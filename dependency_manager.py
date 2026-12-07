@@ -1,5 +1,6 @@
 import os
 import re
+import ast
 import sys
 import json
 import time
@@ -39,11 +40,27 @@ def _t_safe(key: str, fallback: str, **kwargs) -> str:
 
 def is_ffmpeg_missing_error(full_output: str) -> bool:
     low = (full_output or "").lower()
-    if "ffmpeg is not installed" in low or "ffmpeg is missing" in low:
+    if (
+        "ffmpeg is not installed" in low
+        or "ffmpeg is missing" in low
+        or "ffprobe is not installed" in low
+        or "ffprobe is missing" in low
+    ):
         return True
-    if ("filenotfounderror" in low or "winerror 2" in low or "no such file or directory" in low) and "ffmpeg" in low:
+    if (
+        "filenotfounderror" in low
+        or "winerror 2" in low
+        or "no such file or directory" in low
+    ) and ("ffmpeg" in low or "ffprobe" in low):
         return True
     return False
+
+
+def is_ffmpeg_incompatible_error(full_output: str) -> bool:
+    low = (full_output or "").lower()
+    if "unrecognized option" not in low:
+        return False
+    return any(flag in low for flag in ("disposition", "rf64", "avoid_negative_ts"))
 
 
 def classify_local_error(full_output: str) -> Tuple[str, str]:
@@ -81,11 +98,40 @@ def classify_local_error(full_output: str) -> Tuple[str, str]:
             raw,
         )
 
-    if "cuda out of memory" in low or "outofmemoryerror" in low:
+    if any(
+        tok in low
+        for tok in (
+            "cuda out of memory",
+            "outofmemoryerror",
+            "bfcarena::allocaterawinternal",
+            "cudamalloc failed",
+            "cudaerrormemoryallocation",
+        )
+    ):
         return (
             _t_safe(
                 "err_local_cuda_oom",
                 "Your graphics card ran out of video memory (VRAM) for this model. Try MDX23C or Kim Vocal 2, or use the Cloud Engine."
+            ),
+            raw,
+        )
+
+    if any(
+        tok in low
+        for tok in (
+            "_arraymemoryerror",
+            "memoryerror",
+            "unable to allocate",
+            "cannot allocate memory",
+            "can't allocate memory",
+            "defaultcpuallocator: not enough memory",
+            "std::bad_alloc",
+        )
+    ):
+        return (
+            _t_safe(
+                "err_local_ram_oom",
+                "Your system ran out of memory (RAM) while processing this file. Try closing other applications or using the Cloud Engine."
             ),
             raw,
         )
@@ -153,14 +199,22 @@ def classify_local_error(full_output: str) -> Tuple[str, str]:
             raw,
         )
 
-    # Extract concise last meaningful line if available
-    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    # Extract concise last meaningful line if available (stripping raw tqdm bar prefixes
+    # while preserving any exception/error message glued to the end of a tqdm line).
+    tqdm_prefix_re = re.compile(r"^\s*\d{1,3}%\|[^|\r\n]*\|(?:[^\]\r\n]*\]|\s*)")
+    lines = []
+    for ln in raw.splitlines():
+        cleaned = tqdm_prefix_re.sub("", ln).strip()
+        if cleaned:
+            lines.append(cleaned)
     tail = lines[-1] if lines else ""
     generic = _t_safe(
         "err_local_generic",
         "An error occurred while running the local engine. Open Details below for technical logs."
     )
-    if tail and len(tail) <= 220:
+    if tail:
+        if len(tail) > 220:
+            tail = tail[:217] + "..."
         return (f"{generic}\n\n{tail}", raw)
     return (generic, raw)
 
@@ -370,13 +424,29 @@ def _atomic_replace_file(
         raise last_err
 
 
+_FFMPEG_LIB_VERSION_RE = re.compile(
+    r"^\s*(libavformat|libavcodec)\s+(\d+)\.\s*\d+\.\s*\d+\s*/\s*(\d+)\.\s*\d+\.\s*\d+",
+    re.MULTILINE,
+)
+
+
 class DependencyManager:
     _gpu_cache: Dict[str, bool] = {}
+    _executable_cache: Dict[Tuple[str, str, int, int], bool] = {}
+    _executable_cache_lock = threading.Lock()
+    _MIN_FFMPEG_LIBAVFORMAT_MAJOR = 58
+    _MIN_FFMPEG_LIBAVCODEC_MAJOR = 58
 
     @staticmethod
     def clear_gpu_cache() -> None:
         """Clears cached NVIDIA GPU detection results (primarily for tests)."""
         DependencyManager._gpu_cache.clear()
+
+    @staticmethod
+    def clear_executable_cache() -> None:
+        """Clears cached FFmpeg/FFprobe version validation results."""
+        with DependencyManager._executable_cache_lock:
+            DependencyManager._executable_cache.clear()
 
     @staticmethod
     def get_appdata_dir() -> str:
@@ -419,35 +489,159 @@ class DependencyManager:
             return os.path.join(DependencyManager.get_appdata_dir(), "env")
 
     @staticmethod
+    def _parse_ffmpeg_version_compatible(version_output: str) -> bool:
+        """
+        Verifies that FFmpeg/FFprobe -version output reports both compile-time and
+        runtime libavformat >= 58 and libavcodec >= 58 (FFmpeg >= 4.0).
+        """
+        if not version_output:
+            return False
+        libs: Dict[str, Tuple[int, int]] = {}
+        for match in _FFMPEG_LIB_VERSION_RE.finditer(version_output):
+            libs[match.group(1)] = (int(match.group(2)), int(match.group(3)))
+        avf = libs.get("libavformat")
+        avc = libs.get("libavcodec")
+        if avf is None or avc is None:
+            return False
+        return (
+            avf[0] >= DependencyManager._MIN_FFMPEG_LIBAVFORMAT_MAJOR
+            and avf[1] >= DependencyManager._MIN_FFMPEG_LIBAVFORMAT_MAJOR
+            and avc[0] >= DependencyManager._MIN_FFMPEG_LIBAVCODEC_MAJOR
+            and avc[1] >= DependencyManager._MIN_FFMPEG_LIBAVCODEC_MAJOR
+        )
+
+    @staticmethod
+    def _is_compatible_ffmpeg_binary(tool_name: str, exe_path: str) -> bool:
+        """
+        Validates an ffmpeg/ffprobe candidate via `-version` with a lock-guarded
+        stat cache keyed by `(tool_name, normcase(abspath), st_mtime_ns, st_size)`.
+        """
+        norm_path = os.path.normcase(os.path.abspath(exe_path))
+        try:
+            st = os.stat(exe_path)
+        except OSError:
+            return False
+
+        cache_key = (tool_name.lower(), norm_path, st.st_mtime_ns, st.st_size)
+        with DependencyManager._executable_cache_lock:
+            cached = DependencyManager._executable_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        is_valid = False
+        transient_lock = False
+        try:
+            kwargs = get_subprocess_spawn_kwargs()
+            res = subprocess.run(
+                [exe_path, "-version"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=2.0,
+                **kwargs,
+            )
+            if res.returncode == 0:
+                combined = f"{res.stdout or ''}\n{res.stderr or ''}"
+                is_valid = DependencyManager._parse_ffmpeg_version_compatible(combined)
+        except (subprocess.SubprocessError, OSError) as exc:
+            logger.debug(f"Failed to probe {tool_name} candidate at {exe_path}: {exc}")
+            is_valid = False
+            # Avoid permanently poisoning the cache on transient Windows AV/Defender sharing locks (WinError 32)
+            transient_lock = isinstance(exc, OSError) and getattr(exc, "winerror", None) == 32
+
+        if not is_valid:
+            logger.warning(
+                f"Skipping incompatible {tool_name} candidate at {exe_path} "
+                f"(requires libavformat >= {DependencyManager._MIN_FFMPEG_LIBAVFORMAT_MAJOR} "
+                f"and libavcodec >= {DependencyManager._MIN_FFMPEG_LIBAVCODEC_MAJOR})."
+            )
+
+        if not transient_lock:
+            with DependencyManager._executable_cache_lock:
+                DependencyManager._executable_cache[cache_key] = is_valid
+        return is_valid
+
+    @staticmethod
     def get_executable(name: str) -> Optional[str]:
         ext = ".exe" if sys.platform == "win32" else ""
+        tool_key = name.lower()
+        needs_ffmpeg_check = tool_key in ("ffmpeg", "ffprobe")
+        seen_candidates: Set[str] = set()
+
+        def _try_candidate(cand: Optional[str], allow_chmod: bool = False) -> Optional[str]:
+            if not cand:
+                return None
+            norm_key = os.path.normcase(os.path.abspath(cand))
+            if norm_key in seen_candidates:
+                return None
+            seen_candidates.add(norm_key)
+
+            if allow_chmod and sys.platform != "win32":
+                try:
+                    if not os.access(cand, os.X_OK):
+                        os.chmod(cand, 0o755)
+                except Exception:
+                    pass
+
+            if needs_ffmpeg_check and not DependencyManager._is_compatible_ffmpeg_binary(tool_key, cand):
+                return None
+            return cand
 
         # 1. Check local managed bin directory first
         local_path = os.path.join(DependencyManager.get_bin_dir(), name + ext)
         if os.path.isfile(local_path):
-            if sys.platform != "win32":
-                try:
-                    if not os.access(local_path, os.X_OK):
-                        os.chmod(local_path, 0o755)
-                except Exception:
-                    pass
-            return local_path
+            res = _try_candidate(local_path, allow_chmod=True)
+            if res:
+                return res
 
         # 2. Check legacy bin directory (e.g. existing installation at ~/Library/Application Support/EarPurifier/bin)
         legacy_path = os.path.join(DependencyManager.get_appdata_dir(), "bin", name + ext)
         if os.path.isfile(legacy_path):
-            if sys.platform != "win32":
-                try:
-                    if not os.access(legacy_path, os.X_OK):
-                        os.chmod(legacy_path, 0o755)
-                except Exception:
-                    pass
-            return legacy_path
+            res = _try_candidate(legacy_path, allow_chmod=True)
+            if res:
+                return res
 
-        # 3. Check system PATH
-        sys_path = shutil.which(name)
-        if sys_path:
-            return sys_path
+        # 3. Check system PATH (all deduplicated PATH directories; safe with single-arg shutil.which mocks)
+        first_which = shutil.which(name)
+        if first_which:
+            res = _try_candidate(first_which)
+            if res:
+                return res
+
+        raw_path = os.environ.get("PATH", "")
+        if raw_path:
+            seen_dirs: Set[str] = set()
+            for raw_entry in raw_path.split(os.pathsep):
+                entry = raw_entry.strip().strip('"').strip()
+                if not entry:
+                    continue
+                norm_dir = os.path.normcase(os.path.normpath(entry))
+                if norm_dir in seen_dirs:
+                    continue
+                seen_dirs.add(norm_dir)
+
+                try:
+                    cand = shutil.which(name, path=entry)
+                except TypeError:
+                    # Single-arg shutil.which mock: already queried via shutil.which(name) above
+                    break
+
+                if cand and sys.platform == "win32":
+                    # Guard against Windows shutil.which prepending os.curdir before `path`
+                    cand_dir = os.path.normcase(os.path.abspath(os.path.dirname(cand)))
+                    entry_abs = os.path.normcase(os.path.abspath(entry))
+                    if cand_dir != entry_abs:
+                        try:
+                            cand = shutil.which(os.path.join(entry, name))
+                        except TypeError:
+                            cand = None
+
+                if cand:
+                    res = _try_candidate(cand)
+                    if res:
+                        return res
 
         # 4. Check standard Unix / Homebrew paths (bypasses macOS GUI PATH truncation)
         if sys.platform != "win32":
@@ -461,7 +655,9 @@ class DependencyManager:
             for sdir in standard_dirs:
                 cand = os.path.join(sdir, name)
                 if os.path.isfile(cand) and os.access(cand, os.X_OK):
-                    return cand
+                    res = _try_candidate(cand)
+                    if res:
+                        return res
 
         return None
 
@@ -628,11 +824,75 @@ class DependencyManager:
         return found
 
     @staticmethod
+    def _parse_torch_version_py(content: str) -> Tuple[str, Optional[str]]:
+        """
+        Parses torch/version.py for `__version__` and `cuda` using stdlib AST
+        (supporting PEP 526 `Optional[str]`, PEP 604 `str | None`, and legacy
+        unannotated assignments), with an annotation-tolerant regex fallback on
+        SyntaxError/ValueError. Strips leading UTF-8 BOM and normalizes empty
+        `cuda` strings to None.
+        """
+        version_str = ""
+        cuda_val: Optional[str] = None
+        cleaned = content.lstrip("\ufeff")
+        try:
+            tree = ast.parse(cleaned)
+            for node in tree.body:
+                targets: List[ast.AST] = []
+                value_node: Optional[ast.AST] = None
+                if isinstance(node, ast.Assign):
+                    targets = list(node.targets)
+                    value_node = node.value
+                elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                    targets = [node.target]
+                    value_node = node.value
+                else:
+                    continue
+
+                if not isinstance(value_node, ast.Constant):
+                    continue
+                val = value_node.value
+                if not isinstance(val, (str, type(None))):
+                    continue
+
+                for tgt in targets:
+                    if not isinstance(tgt, ast.Name):
+                        continue
+                    if tgt.id == "__version__" and isinstance(val, str):
+                        version_str = val
+                    elif tgt.id == "cuda":
+                        cuda_val = val.strip() if (isinstance(val, str) and val.strip()) else None
+            return version_str, cuda_val
+        except (SyntaxError, ValueError):
+            ver_matches = list(
+                re.finditer(
+                    r"""^\s*__version__\s*(?::[^=]+)?=\s*['"]([^'"]+)['"]""",
+                    cleaned,
+                    re.MULTILINE,
+                )
+            )
+            if ver_matches:
+                version_str = ver_matches[-1].group(1)
+
+            cuda_matches = list(
+                re.finditer(
+                    r"""^\s*cuda\s*(?::[^=]+)?=\s*(?:None\b|['"]([^'"]*)['"])""",
+                    cleaned,
+                    re.MULTILINE,
+                )
+            )
+            if cuda_matches:
+                matched_str = cuda_matches[-1].group(1)
+                cuda_val = matched_str.strip() if (matched_str and matched_str.strip()) else None
+            return version_str, cuda_val
+
+    @staticmethod
     def get_installed_torch_info() -> Dict[str, Any]:
         """
         Zero-subprocess inspection of installed PyTorch inside the local engine.
-        Reads site-packages/torch/version.py directly (checking `cuda = None` vs
-        CUDA string, because PyPI wheels omit `+cpu` in dist-info/METADATA).
+        Reads site-packages/torch/version.py directly via AST parsing (handling
+        PEP 526/604 type annotations as well as unannotated assignments, because
+        PyPI wheels omit `+cpu` in dist-info/METADATA).
         Falls back to torch-*.dist-info/METADATA only if version.py is absent.
         """
         for sp in DependencyManager.get_site_packages_dirs():
@@ -641,15 +901,7 @@ class DependencyManager:
                 try:
                     with open(version_py, "r", encoding="utf-8", errors="replace") as f:
                         content = f.read()
-                    ver_match = re.search(r"""__version__\s*=\s*['"]([^'"]+)['"]""", content)
-                    version_str = ver_match.group(1) if ver_match else ""
-
-                    cuda_val: Optional[str] = None
-                    cuda_none = re.search(r"""^\s*cuda\s*=\s*None\b""", content, re.MULTILINE)
-                    if not cuda_none:
-                        cuda_str_match = re.search(r"""^\s*cuda\s*=\s*['"]([^'"]+)['"]""", content, re.MULTILINE)
-                        if cuda_str_match:
-                            cuda_val = cuda_str_match.group(1)
+                    version_str, cuda_val = DependencyManager._parse_torch_version_py(content)
 
                     return {
                         "installed": True,
@@ -3037,6 +3289,7 @@ class FFmpegDownloader(QThread):
 
             _atomic_replace_file(staged_ffmpeg, os.path.join(bin_dir, f"ffmpeg{ext}"))
             _atomic_replace_file(staged_ffprobe, os.path.join(bin_dir, f"ffprobe{ext}"))
+            DependencyManager.clear_executable_cache()
 
             self.status_update.emit("FFmpeg installed successfully.")
             self.progress_update.emit(100)
@@ -3278,21 +3531,47 @@ class EngineDownloader(QThread):
         except Exception as e:
             logger.warning(f"CUDA driver API probe failed (non-fatal, trying fallback): {e}")
 
-        # Fallback 1: If driver version is still unknown (and not confirmed 0 devices), try nvidia-smi output
-        if probe_result.get("driver") is None and probe_result.get("device_count") != 0:
+        # Fallback 1: If driver version or compute capability is still unknown
+        # (and not confirmed 0 devices), query nvidia-smi
+        if probe_result.get("device_count") != 0 and (
+            probe_result.get("driver") is None or probe_result.get("compute_cap_major") is None
+        ):
             smi = shutil.which("nvidia-smi")
             if smi:
-                try:
-                    smi_res = self._run_tracked_command([smi], env=engine_env, timeout=5)
-                    if smi_res.returncode == 0 and smi_res.stdout:
-                        m = re.search(r"CUDA Version:\s*(\d+)\.(\d+)", smi_res.stdout)
-                        if m:
-                            probe_result["driver"] = [int(m.group(1)), int(m.group(2))]
-                            probe_result["source"] = "nvidia-smi"
-                except InterruptedError:
-                    raise
-                except Exception as e:
-                    logger.debug(f"nvidia-smi fallback probe failed (non-fatal): {e}")
+                if probe_result.get("driver") is None:
+                    try:
+                        smi_res = self._run_tracked_command([smi], env=engine_env, timeout=5)
+                        if smi_res.returncode == 0 and smi_res.stdout:
+                            m = re.search(r"CUDA(?:\s+\w+)*\s+Version:\s*(\d+)\.(\d+)", smi_res.stdout)
+                            if m:
+                                probe_result["driver"] = [int(m.group(1)), int(m.group(2))]
+                                probe_result["source"] = "nvidia-smi"
+                    except InterruptedError:
+                        raise
+                    except Exception as e:
+                        logger.debug(f"nvidia-smi fallback probe failed (non-fatal): {e}")
+
+                if probe_result.get("compute_cap_major") is None:
+                    try:
+                        cc_res = self._run_tracked_command(
+                            [smi, "--query-gpu=compute_cap", "--format=csv,noheader"],
+                            env=engine_env,
+                            timeout=5,
+                        )
+                        if cc_res.returncode == 0 and cc_res.stdout:
+                            max_cc = None
+                            for ln in cc_res.stdout.splitlines():
+                                cc_m = re.match(r"^\s*(\d+)\.(\d+)\s*$", ln)
+                                if cc_m:
+                                    maj = int(cc_m.group(1))
+                                    if max_cc is None or maj > max_cc:
+                                        max_cc = maj
+                            if max_cc is not None:
+                                probe_result["compute_cap_major"] = max_cc
+                    except InterruptedError:
+                        raise
+                    except Exception as e:
+                        logger.debug(f"nvidia-smi compute_cap probe failed (non-fatal): {e}")
 
         logger.info(f"CUDA hardware probe result: {probe_result}")
         return probe_result
@@ -3418,6 +3697,82 @@ class EngineDownloader(QThread):
 
             marker_file = os.path.join(env_dir, ".engine_installed")
             in_progress_file = os.path.join(env_dir, ".engine_in_progress")
+
+            # Idempotency guard: if upgrade_to_gpu was triggered on an env that already
+            # has CUDA PyTorch installed, run a fast end-to-end CUDA + ONNXRuntime + CLI
+            # health check before mutating or re-downloading anything.
+            if self.upgrade_to_gpu and not rebuild_env and sys.platform != "darwin":
+                existing_torch = DependencyManager.get_installed_torch_info()
+                separator_exe_ok = os.path.exists(DependencyManager.get_engine_separator_exe())
+                if existing_torch.get("is_cuda") and separator_exe_ok:
+                    health_script = (
+                        "import importlib.metadata as m, json, torch, audio_separator, "
+                        "onnxruntime as ort, soundfile, scipy\n"
+                        "print(json.dumps({\n"
+                        "    'torch_version': getattr(torch, '__version__', ''),\n"
+                        "    'dist_version': m.version('torch'),\n"
+                        "    'cuda': getattr(torch.version, 'cuda', None),\n"
+                        "    'cuda_available': bool(torch.cuda.is_available()),\n"
+                        "    'ort_providers': list(ort.get_available_providers()),\n"
+                        "}))\n"
+                    )
+                    try:
+                        h_res = self._run_tracked_command(
+                            [python_exe, "-c", health_script],
+                            env=engine_env,
+                            timeout=60,
+                        )
+                        h_data: Dict[str, Any] = {}
+                        if h_res.returncode == 0 and h_res.stdout:
+                            for ln in reversed(h_res.stdout.splitlines()):
+                                ln = ln.strip()
+                                if ln.startswith("{") and ln.endswith("}"):
+                                    try:
+                                        h_data = json.loads(ln)
+                                        break
+                                    except Exception:
+                                        pass
+                        h_torch_ver = str(h_data.get("torch_version") or h_data.get("dist_version") or "")
+                        h_dist_ver = str(h_data.get("dist_version") or "")
+                        h_cuda = h_data.get("cuda")
+                        h_cuda_avail = bool(h_data.get("cuda_available", False))
+                        h_providers = h_data.get("ort_providers") or []
+                        win_cu_ok = (
+                            sys.platform != "win32"
+                            or "+cu" in h_dist_ver
+                            or "+cu" in h_torch_ver
+                        )
+                        if (
+                            h_res.returncode == 0
+                            and bool(h_cuda)
+                            and win_cu_ok
+                            and h_cuda_avail
+                            and "CUDAExecutionProvider" in h_providers
+                        ):
+                            logger.info(
+                                "GPU upgrade idempotency check passed (torch=%s, cuda=%s, ort_cuda=True); "
+                                "skipping redundant reinstall.",
+                                h_torch_ver, h_cuda,
+                            )
+                            with open(marker_file, "w", encoding="utf-8") as f:
+                                f.write(f"INSTALLED\nmode=cuda\ntorch={h_torch_ver}\n")
+                            if os.path.exists(in_progress_file):
+                                try:
+                                    os.remove(in_progress_file)
+                                except Exception:
+                                    pass
+                            self.status_update.emit("Local AI Engine (GPU Accelerated) installed successfully.")
+                            self.progress_update.emit(100)
+                            self.finished_download.emit(True, "Success")
+                            return
+                        logger.warning(
+                            "Existing CUDA PyTorch failed GPU health check (rc=%s, data=%s); proceeding with clean reinstall.",
+                            h_res.returncode, h_data,
+                        )
+                    except InterruptedError:
+                        raise
+                    except Exception as e:
+                        logger.warning(f"GPU upgrade health check failed ({e}); proceeding with clean reinstall.")
 
             # Mark environment mutation in progress so legacy backfill never resurrects
             # a partially installed or Step-4-rejected environment.

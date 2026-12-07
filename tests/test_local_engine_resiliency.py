@@ -20,6 +20,8 @@ import hashlib
 import zipfile
 import tempfile
 import threading
+import contextlib
+import subprocess
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch, MagicMock
@@ -51,6 +53,8 @@ from dependency_manager import (
     _atomic_replace_file,
     load_installed_model_checksums,
     classify_local_error,
+    is_ffmpeg_missing_error,
+    is_ffmpeg_incompatible_error,
 )
 from local_processor import LocalJobProcessor
 from config_manager import ConfigManager
@@ -66,10 +70,12 @@ app = QApplication.instance() or QApplication([])
 class TestLocalEngineResiliency(unittest.TestCase):
     def setUp(self):
         DependencyManager.clear_gpu_cache()
+        DependencyManager.clear_executable_cache()
         self.tmp_dir = tempfile.mkdtemp(prefix="ep_resiliency_")
 
     def tearDown(self):
         DependencyManager.clear_gpu_cache()
+        DependencyManager.clear_executable_cache()
         i18n.set_language("ar")
         if os.path.exists(self.tmp_dir):
             shutil.rmtree(self.tmp_dir, ignore_errors=True)
@@ -327,8 +333,12 @@ class TestLocalEngineResiliency(unittest.TestCase):
         os.makedirs(env_dir, exist_ok=True)
         os.makedirs(bin_dir, exist_ok=True)
         py_exe = os.path.join(env_dir, "python.exe")
+        scripts_dir = os.path.join(env_dir, "Scripts")
+        os.makedirs(scripts_dir, exist_ok=True)
+        sep_exe = os.path.join(scripts_dir, "audio-separator.exe")
         mamba_exe = os.path.join(bin_dir, "micromamba.exe")
         open(py_exe, "w").close()
+        open(sep_exe, "w").close()
         open(mamba_exe, "w").close()
 
         downloader = EngineDownloader()
@@ -915,8 +925,12 @@ class TestLocalEngineResiliency(unittest.TestCase):
         os.makedirs(torch_dir, exist_ok=True)
         os.makedirs(bin_dir, exist_ok=True)
         py_exe = os.path.join(env_dir, "python.exe")
+        scripts_dir = os.path.join(env_dir, "Scripts")
+        os.makedirs(scripts_dir, exist_ok=True)
+        sep_exe = os.path.join(scripts_dir, "audio-separator.exe")
         mamba_exe = os.path.join(bin_dir, "micromamba.exe")
         open(py_exe, "w").close()
+        open(sep_exe, "w").close()
         open(mamba_exe, "w").close()
         with open(os.path.join(torch_dir, "version.py"), "w", encoding="utf-8") as f:
             f.write("__version__ = '2.15.0+cpu'\ncuda = None\n")
@@ -3098,6 +3112,1115 @@ class TestSegmentedDownloaderAndSpeedTelemetry(unittest.TestCase):
                 self.assertIsNone(win.model_thread)
                 self.assertEqual(win._retired_model_threads, [])
                 fake_th.deleteLater.assert_called_once()
+            finally:
+                win.close()
+
+
+class TestV102LocalEngineFixes(unittest.TestCase):
+    """Regression suite for v1.0.2 Fixes 1-4 (AST torch parser, streaming separator, UMD probe, overlay progress)."""
+
+    def setUp(self):
+        DependencyManager.clear_gpu_cache()
+        self.tmp_dir = tempfile.mkdtemp(prefix="ep_v102_")
+
+    def tearDown(self):
+        DependencyManager.clear_gpu_cache()
+        i18n.set_language("ar")
+        if os.path.exists(self.tmp_dir):
+            shutil.rmtree(self.tmp_dir, ignore_errors=True)
+        qapp = QApplication.instance()
+        if qapp:
+            qapp.closeAllWindows()
+            qapp.processEvents()
+
+    # ── Fix 1: AST-based torch/version.py parsing ────────────────────────────
+
+    def test_get_installed_torch_info_pep526_pep604_empty_and_syntax_fallback(self):
+        """Parses PEP 526 Optional[str], PEP 604 str | None, annotated __version__, empty '', None, and syntax fallback."""
+        env_dir = os.path.join(self.tmp_dir, "env")
+        torch_dir = os.path.join(env_dir, "Lib", "site-packages", "torch")
+        os.makedirs(torch_dir, exist_ok=True)
+        vpath = os.path.join(torch_dir, "version.py")
+
+        cases = [
+            (
+                "from typing import Optional\n__version__ = '2.14.1+cu126'\ncuda: Optional[str] = '12.6'\n",
+                "2.14.1+cu126", "12.6", True,
+            ),
+            (
+                "from typing import Optional\n__version__: str = '2.15.0+cpu'\ncuda: Optional[str] = None\n",
+                "2.15.0+cpu", None, False,
+            ),
+            (
+                "__version__: str = '2.11.0+cu128'\ncuda: str | None = '12.8'\n",
+                "2.11.0+cu128", "12.8", True,
+            ),
+            (
+                "__version__: str = '2.11.0+cpu'\ncuda: str | None = None\n",
+                "2.11.0+cpu", None, False,
+            ),
+            (
+                "__version__ = '2.14.1'\ncuda: Optional[str] = ''\n",
+                "2.14.1", None, False,
+            ),
+            (
+                # Malformed syntax on unrelated line -> regex fallback must still parse annotated cuda & __version__
+                "def broken(:\n__version__: str = '2.14.1+cu126'\ncuda: Optional[str] = '12.6'\n",
+                "2.14.1+cu126", "12.6", True,
+            ),
+            (
+                "def broken(:\n__version__: str = '2.15.0+cpu'\ncuda: Optional[str] = None\n",
+                "2.15.0+cpu", None, False,
+            ),
+            (
+                # UTF-8 BOM prefix must not drop __version__ or cuda
+                "\ufeff__version__ = '2.14.1+cu126'\ncuda: Optional[str] = '12.6'\n",
+                "2.14.1+cu126", "12.6", True,
+            ),
+            (
+                # Null byte triggers ValueError in ast.parse -> regex fallback must still succeed
+                "__version__ = '2.14.1+cu126'\x00\ncuda: Optional[str] = '12.6'\n",
+                "2.14.1+cu126", "12.6", True,
+            ),
+        ]
+
+        with patch("sys.platform", "win32"), \
+             patch.object(DependencyManager, "get_env_dir", return_value=env_dir), \
+             patch.object(DependencyManager, "has_local_engine", return_value=True), \
+             patch.object(DependencyManager, "has_nvidia_gpu", return_value=True):
+            for content, exp_ver, exp_cuda, exp_is_cuda in cases:
+                with open(vpath, "w", encoding="utf-8") as f:
+                    f.write(content)
+                info = DependencyManager.get_installed_torch_info()
+                self.assertTrue(info["installed"])
+                self.assertEqual(info["version"], exp_ver)
+                self.assertEqual(info["cuda"], exp_cuda)
+                self.assertEqual(info["is_cuda"], exp_is_cuda)
+                self.assertEqual(DependencyManager.needs_gpu_engine_upgrade(), not exp_is_cuda)
+
+    # ── Fix 1: EngineDownloader(upgrade_to_gpu=True) idempotency ─────────────
+
+    def test_engine_downloader_upgrade_idempotency_healthy_noop_and_broken_ort_reinstall(self):
+        """upgrade_to_gpu skips reinstall if CUDA + ORT CUDAExecutionProvider are healthy; reinstalls if ORT is broken."""
+        env_dir = os.path.join(self.tmp_dir, "env")
+        bin_dir = os.path.join(self.tmp_dir, "bin")
+        torch_dir = os.path.join(env_dir, "Lib", "site-packages", "torch")
+        os.makedirs(torch_dir, exist_ok=True)
+        os.makedirs(bin_dir, exist_ok=True)
+        py_exe = os.path.join(env_dir, "python.exe")
+        scripts_dir = os.path.join(env_dir, "Scripts")
+        os.makedirs(scripts_dir, exist_ok=True)
+        sep_exe = os.path.join(scripts_dir, "audio-separator.exe")
+        mamba_exe = os.path.join(bin_dir, "micromamba.exe")
+        open(py_exe, "w").close()
+        open(sep_exe, "w").close()
+        open(mamba_exe, "w").close()
+        with open(os.path.join(torch_dir, "version.py"), "w", encoding="utf-8") as f:
+            f.write("__version__ = '2.14.1+cu126'\ncuda: Optional[str] = '12.6'\n")
+        in_prog = os.path.join(env_dir, ".engine_in_progress")
+        with open(in_prog, "w", encoding="utf-8") as f:
+            f.write("IN_PROGRESS\n")
+
+        # Subtest A: Healthy CUDA + CUDAExecutionProvider -> no-op success (no uninstall, no pip install)
+        dl_ok = EngineDownloader(upgrade_to_gpu=True)
+        ok_calls = []
+        ok_pcts = []
+        ok_results = []
+        dl_ok.progress_update.connect(ok_pcts.append)
+        dl_ok.finished_download.connect(lambda ok, msg: ok_results.append((ok, msg)))
+
+        def fake_popen_healthy(cmd, **kwargs):
+            ok_calls.append(cmd)
+            proc = MagicMock()
+            proc.pid = 1101
+            proc.returncode = 0
+            joined = " ".join(str(x) for x in cmd)
+            if "version_info.major" in joined:
+                proc.communicate.return_value = ("3.11\n", "")
+            elif "cuDriverGetVersion" in joined:
+                proc.communicate.return_value = ('{"driver": [13, 4], "device_count": 1, "compute_cap_major": 12}\n', "")
+            elif "ort_providers" in joined:
+                proc.communicate.return_value = (
+                    '{"torch_version": "2.14.1+cu126", "dist_version": "2.14.1+cu126", '
+                    '"cuda": "12.6", "cuda_available": true, "ort_providers": ["CUDAExecutionProvider", "CPUExecutionProvider"]}\n',
+                    "",
+                )
+            else:
+                proc.communicate.return_value = ("", "")
+            return proc
+
+        with patch("sys.platform", "win32"), \
+             patch.object(DependencyManager, "get_env_dir", return_value=env_dir), \
+             patch.object(DependencyManager, "get_bin_dir", return_value=bin_dir), \
+             patch.object(DependencyManager, "get_appdata_dir", return_value=self.tmp_dir), \
+             patch.object(DependencyManager, "get_engine_python", return_value=py_exe), \
+             patch.object(DependencyManager, "has_nvidia_gpu", return_value=True), \
+             patch("subprocess.Popen", side_effect=fake_popen_healthy), \
+             patch("process_tracker.register_process"), \
+             patch("process_tracker.unregister_process"):
+            dl_ok.run()
+
+        self.assertEqual(ok_results, [(True, "Success")])
+        self.assertIn(100, ok_pcts)
+        self.assertFalse(any("uninstall" in c for c in ok_calls))
+        self.assertFalse(any("pip" in c for c in ok_calls))
+        self.assertFalse(os.path.exists(in_prog))
+        marker = os.path.join(env_dir, ".engine_installed")
+        self.assertTrue(os.path.isfile(marker))
+        with open(marker, "r", encoding="utf-8") as f:
+            self.assertIn("mode=cuda", f.read())
+
+        # Subtest B: Broken onnxruntime-gpu (only CPUExecutionProvider) -> must proceed with clean uninstall + reinstall
+        dl_fix = EngineDownloader(upgrade_to_gpu=True)
+        fix_calls = []
+        fix_results = []
+        dl_fix.finished_download.connect(lambda ok, msg: fix_results.append((ok, msg)))
+
+        def fake_popen_broken_ort(cmd, **kwargs):
+            fix_calls.append(cmd)
+            proc = MagicMock()
+            proc.pid = 1102
+            proc.returncode = 0
+            joined = " ".join(str(x) for x in cmd)
+            if "version_info.major" in joined:
+                proc.communicate.return_value = ("3.11\n", "")
+            elif "cuDriverGetVersion" in joined:
+                proc.communicate.return_value = ('{"driver": [13, 4], "device_count": 1, "compute_cap_major": 12}\n', "")
+            elif "ort_providers" in joined:
+                proc.communicate.return_value = (
+                    '{"torch_version": "2.14.1+cu126", "dist_version": "2.14.1+cu126", '
+                    '"cuda": "12.6", "cuda_available": true, "ort_providers": ["CPUExecutionProvider"]}\n',
+                    "",
+                )
+            elif "torch==" in joined:
+                proc.communicate.return_value = ("torch==2.11.0+cu128\ntorchvision==0.26.0+cu128\n", "")
+            elif "cuda_available" in joined:
+                proc.communicate.return_value = (
+                    '{"torch_version": "2.11.0+cu128", "dist_version": "2.11.0+cu128", "cuda": "12.8", "cuda_available": true, "mps_available": false}\n',
+                    "",
+                )
+            else:
+                proc.communicate.return_value = ("", "")
+            return proc
+
+        with patch("sys.platform", "win32"), \
+             patch.object(DependencyManager, "get_env_dir", return_value=env_dir), \
+             patch.object(DependencyManager, "get_bin_dir", return_value=bin_dir), \
+             patch.object(DependencyManager, "get_appdata_dir", return_value=self.tmp_dir), \
+             patch.object(DependencyManager, "get_engine_python", return_value=py_exe), \
+             patch.object(DependencyManager, "has_nvidia_gpu", return_value=True), \
+             patch("subprocess.Popen", side_effect=fake_popen_broken_ort), \
+             patch("process_tracker.register_process"), \
+             patch("process_tracker.unregister_process"):
+            dl_fix.run()
+
+        self.assertEqual(fix_results, [(True, "Success")])
+        self.assertTrue(any("uninstall" in c for c in fix_calls), "Broken ORT must trigger clean reinstall")
+        self.assertTrue(any("audio-separator[gpu]" in c for c in fix_calls))
+
+        # Subtest C: Missing audio-separator.exe -> must NOT falsely short-circuit; must reinstall!
+        os.remove(sep_exe)
+        dl_missing_exe = EngineDownloader(upgrade_to_gpu=True)
+        miss_calls = []
+        miss_results = []
+        dl_missing_exe.finished_download.connect(lambda ok, msg: miss_results.append((ok, msg)))
+
+        def fake_popen_missing_exe(cmd, **kwargs):
+            miss_calls.append(cmd)
+            proc = MagicMock()
+            proc.pid = 1103
+            proc.returncode = 0
+            joined = " ".join(str(x) for x in cmd)
+            if "version_info.major" in joined:
+                proc.communicate.return_value = ("3.11\n", "")
+            elif "cuDriverGetVersion" in joined:
+                proc.communicate.return_value = ('{"driver": [13, 4], "device_count": 1, "compute_cap_major": 12}\n', "")
+            elif "torch==" in joined:
+                proc.communicate.return_value = ("torch==2.11.0+cu128\ntorchvision==0.26.0+cu128\n", "")
+            elif "cuda_available" in joined:
+                proc.communicate.return_value = (
+                    '{"torch_version": "2.11.0+cu128", "dist_version": "2.11.0+cu128", "cuda": "12.8", "cuda_available": true, "mps_available": false}\n',
+                    "",
+                )
+            else:
+                proc.communicate.return_value = ("", "")
+            return proc
+
+        with patch("sys.platform", "win32"), \
+             patch.object(DependencyManager, "get_env_dir", return_value=env_dir), \
+             patch.object(DependencyManager, "get_bin_dir", return_value=bin_dir), \
+             patch.object(DependencyManager, "get_appdata_dir", return_value=self.tmp_dir), \
+             patch.object(DependencyManager, "get_engine_python", return_value=py_exe), \
+             patch.object(DependencyManager, "has_nvidia_gpu", return_value=True), \
+             patch("subprocess.Popen", side_effect=fake_popen_missing_exe), \
+             patch("process_tracker.register_process"), \
+             patch("process_tracker.unregister_process"):
+            dl_missing_exe.run()
+
+        self.assertEqual(miss_results, [(True, "Success")])
+        self.assertTrue(any("uninstall" in c for c in miss_calls), "Missing audio-separator.exe must trigger reinstall")
+
+    # ── Fix 1 & Fix 4: MainWindow short-circuit & overlay progress binding ───
+
+    def test_main_window_gpu_upgrade_short_circuit_and_engine_overlay_progress_binding(self):
+        """start_gpu_engine_upgrade short-circuits when already CUDA; engine_overlay exits marquee on progress."""
+        with patch.object(MainWindow, "init_threads"), \
+             patch.object(MainWindow, "start_auto_update_check"), \
+             patch.object(DependencyManager, "has_ffmpeg", return_value=True), \
+             patch.object(DependencyManager, "has_local_engine", return_value=False):
+            win = MainWindow()
+            try:
+                # Fix 4: start_engine_download binds to engine_overlay.set_progress
+                fake_ed = MagicMock()
+                fake_ed.isRunning.return_value = False
+                connected_slots = []
+                fake_ed.progress_update.connect.side_effect = connected_slots.append
+                with patch("ui.main_window.EngineDownloader", return_value=fake_ed):
+                    win.start_engine_download()
+                self.assertEqual(win.engine_overlay.progress.minimum(), 0)
+                self.assertEqual(win.engine_overlay.progress.maximum(), 0)
+                self.assertEqual(len(connected_slots), 1)
+                self.assertEqual(connected_slots[0], win.engine_overlay.set_progress)
+
+                # Emitting 45 switches progress bar out of (0, 0) indeterminate marquee into (0, 100) @ 45
+                connected_slots[0](45)
+                self.assertEqual(win.engine_overlay.progress.maximum(), 100)
+                self.assertEqual(win.engine_overlay.progress.value(), 45)
+
+                # Fix 1: start_gpu_engine_upgrade short-circuits and hides banner if not needed
+                win.engine_thread = None
+                win.gpu_upgrade_banner.setVisible(True)
+                with patch.object(DependencyManager, "needs_gpu_engine_upgrade", return_value=False), \
+                     patch("ui.main_window.EngineDownloader") as mock_ed:
+                    win.start_gpu_engine_upgrade()
+                    mock_ed.assert_not_called()
+                    self.assertTrue(win.gpu_upgrade_banner.isHidden())
+            finally:
+                win.engine_thread = None
+                win.close()
+
+    # ── Fix 3: nvidia-smi CUDA UMD Version + compute_cap fallback ────────────
+
+    def test_cuda_probe_nvidia_smi_umd_version_and_blackwell_compute_cap(self):
+        """_probe_cuda_hardware parses 'CUDA UMD Version: 13.4' and queries compute_cap for Blackwell routing."""
+        dl = EngineDownloader()
+
+        # Case A: Blackwell compute_cap=12.0 -> ['cu128', 'cu126']
+        def fake_smi_blackwell(cmd, env, timeout=None):
+            res = MagicMock()
+            if "-c" in cmd:
+                res.returncode = 1
+                res.stdout = ""
+            elif "--query-gpu=compute_cap" in cmd:
+                res.returncode = 0
+                res.stdout = "12.0\n"
+            else:
+                res.returncode = 0
+                res.stdout = "| NVIDIA-SMI 617.42                 KMD Version: 617.42        CUDA UMD Version: 13.4     |"
+            return res
+
+        with patch("sys.platform", "win32"), \
+             patch.object(dl, "_run_tracked_command", side_effect=fake_smi_blackwell), \
+             patch("shutil.which", return_value="nvidia-smi"):
+            probe = dl._probe_cuda_hardware("python.exe", {})
+            self.assertEqual(probe["driver"], [13, 4])
+            self.assertEqual(probe["compute_cap_major"], 12)
+            self.assertEqual(probe["source"], "nvidia-smi")
+            self.assertEqual(
+                DependencyManager.select_pytorch_cuda_indices(
+                    probe["driver"], compute_cap_major=probe["compute_cap_major"]
+                ),
+                ["cu128", "cu126"],
+            )
+
+        # Case B: compute_cap query fails -> falls back to ['cu126', 'cu124', 'cu121']
+        def fake_smi_no_cc(cmd, env, timeout=None):
+            res = MagicMock()
+            if "-c" in cmd:
+                res.returncode = 1
+                res.stdout = ""
+            elif "--query-gpu=compute_cap" in cmd:
+                res.returncode = 1
+                res.stdout = ""
+            else:
+                res.returncode = 0
+                res.stdout = "| NVIDIA-SMI 617.42                 KMD Version: 617.42        CUDA UMD Version: 13.4     |"
+            return res
+
+        with patch("sys.platform", "win32"), \
+             patch.object(dl, "_run_tracked_command", side_effect=fake_smi_no_cc), \
+             patch("shutil.which", return_value="nvidia-smi"):
+            probe = dl._probe_cuda_hardware("python.exe", {})
+            self.assertEqual(probe["driver"], [13, 4])
+            self.assertIsNone(probe["compute_cap_major"])
+            self.assertEqual(
+                DependencyManager.select_pytorch_cuda_indices(
+                    probe["driver"], compute_cap_major=probe["compute_cap_major"]
+                ),
+                ["cu126", "cu124", "cu121"],
+            )
+
+    # ── Fix 2: local_stream_runner unit tests ────────────────────────────────
+
+    def test_local_stream_runner_chunk_plan_scaling_progress_autocast_and_stem_guards(self):
+        """Verifies local_stream_runner chunk geometry, <30s tail merge, scaling, progress, autocast, and stem guards."""
+        import local_stream_runner as lsr
+
+        # 1. Exact 48 kHz -> 44.1 kHz integer geometry & <30s tail merge
+        self.assertEqual(lsr.compute_chunk_plan(0, 48000, 44100), [])
+
+        # 320s file -> trailing 20s < 30s merged into single chunk
+        plan_320 = lsr.compute_chunk_plan(320 * 48000, 48000, 44100)
+        self.assertEqual(len(plan_320), 1)
+        self.assertEqual((plan_320[0]["u_start"], plan_320[0]["u_end"]), (0, 320 * 48000))
+
+        # 610s file -> chunk 0 [0..300s], chunk 1 [298s..610s] (12s tail merged)
+        plan_610 = lsr.compute_chunk_plan(610 * 48000, 48000, 44100)
+        self.assertEqual(len(plan_610), 2)
+        self.assertEqual(plan_610[0]["u_end"], 300 * 48000)
+        self.assertEqual(plan_610[0]["right_pad_out"], 88200)
+        self.assertEqual(plan_610[0]["fade_frames_out"], 88200)
+        self.assertEqual(plan_610[1]["u_start"], 298 * 48000)
+        self.assertEqual(plan_610[1]["u_end"], 610 * 48000)
+        self.assertEqual(plan_610[1]["left_pad_out"], 88200)
+        self.assertEqual(plan_610[1]["right_pad_out"], 0)
+
+        # 2. Scale factors: out_scale is ALWAYS 1.0 (no PCM_16 clipping on peak=1.0, no boost on quiet files)
+        self.assertEqual(lsr.compute_scale_factors(1.0), (0.9, 1.0))
+        self.assertEqual(lsr.compute_scale_factors(0.2), (1.0, 1.0))
+        self.assertEqual(lsr.compute_scale_factors(0.0), (1.0, 1.0))
+
+        # 3. MonotonicProgressEmitter + tqdm wrapper
+        emitted = []
+        emitter = lsr.MonotonicProgressEmitter([300.0, 300.0], emit_fn=emitted.append)
+        emitter.emit(0)
+        tq = emitter.make_tqdm_replacement()
+        emitter.set_chunk(0)
+        self.assertEqual(list(tq(range(4))), [0, 1, 2, 3])
+        emitter.set_chunk(1)
+        self.assertEqual(list(tq(range(4))), [0, 1, 2, 3])
+        emitter.emit(100)
+        self.assertEqual(emitted[0], 0)
+        self.assertEqual(emitted[-1], 100)
+        # Strictly increasing (monotonic & deduplicated)
+        self.assertEqual(emitted, sorted(set(emitted)))
+
+        # 4. Autocast context factory
+        class _FakeDev:
+            def __init__(self, t):
+                self.type = t
+
+        class _FakeSep:
+            def __init__(self, prec, dev):
+                self.effective_precision = prec
+                self.torch_device = dev
+
+        ctx_fp32 = lsr.get_autocast_context_factory(_FakeSep("fp32", _FakeDev("cuda")), object())
+        self.assertIs(ctx_fp32, contextlib.nullcontext)
+        ctx_dml = lsr.get_autocast_context_factory(_FakeSep("autocast", _FakeDev("privateuseone")), object())
+        self.assertIs(ctx_dml, contextlib.nullcontext)
+
+        # Verify autocast calls torch.amp.autocast_mode.autocast when precision == 'autocast'
+        fake_ac_mod = MagicMock()
+        fake_torch = MagicMock()
+        fake_torch.amp.autocast_mode = fake_ac_mod
+        with patch.dict(sys.modules, {"torch": fake_torch, "torch.amp": fake_torch.amp, "torch.amp.autocast_mode": fake_ac_mod}):
+            ac_factory = lsr.get_autocast_context_factory(_FakeSep("autocast", _FakeDev("cuda")), object())
+            ac_factory()
+            fake_ac_mod.autocast.assert_called_once_with("cuda")
+
+        # 5. MDXSeparator primary_stem_name guard & MDXCSeparator override_model_segment_size
+        class _FakeMix:
+            shape = (2, 44100)
+
+        class _FakeBadMdx:
+            primary_stem_name = "Instrumental"
+            def demix(self, mix):
+                raise AssertionError("demix must not be called when primary_stem_name != Vocals")
+
+        with self.assertRaises(RuntimeError):
+            lsr.demix_vocals_chunk(_FakeBadMdx(), _FakeMix(), 44100)
+
+        mdxc_calls = []
+
+        class _FakeMdxc:
+            primary_stem_name = "Vocals"
+            def _use_model_segment_override(self, dur):
+                return dur < 10.0
+            def demix(self, mix, override_model_segment_size=None):
+                mdxc_calls.append(override_model_segment_size)
+                return {"Vocals": "VOCAL_TENSOR", "Instrumental": "INST_TENSOR"}
+
+        with patch.object(lsr, "_normalize_vocals_output", side_effect=lambda arr, n: (arr, n)):
+            res = lsr.demix_vocals_chunk(_FakeMdxc(), _FakeMix(), 44100)
+            self.assertEqual(res, ("VOCAL_TENSOR", 44100))
+            self.assertEqual(mdxc_calls, [True])
+
+            # Legacy audio-separator <=0.40 MDXCSeparator (no override_model_segment_size kwarg,
+            # primary_stem_name != Vocals) must still extract Vocals from returned stem dict
+            class _LegacyMdxc:
+                primary_stem_name = "Instrumental"
+                model_data_cfgdict = object()
+                def demix(self, mix):
+                    return {"Vocals": "LEGACY_VOCALS", "Instrumental": "LEGACY_INST"}
+
+            res_legacy = lsr.demix_vocals_chunk(_LegacyMdxc(), _FakeMix(), 44100)
+            self.assertEqual(res_legacy, ("LEGACY_VOCALS", 44100))
+
+        # 6. Legacy sep.use_autocast fallback when effective_precision is absent
+        class _LegacySep:
+            use_autocast = True
+            torch_device = _FakeDev("cuda")
+
+        fake_ac_mod2 = MagicMock()
+        fake_torch2 = MagicMock()
+        fake_torch2.amp.autocast_mode = fake_ac_mod2
+        with patch.dict(sys.modules, {"torch": fake_torch2, "torch.amp": fake_torch2.amp, "torch.amp.autocast_mode": fake_ac_mod2}):
+            ac_legacy = lsr.get_autocast_context_factory(_LegacySep(), object())
+            ac_legacy()
+            fake_ac_mod2.autocast.assert_called_once_with("cuda")
+
+        # 7. _ChunkTqdm auxiliary methods & _release_chunk_memory MPS + clear_gpu_cache
+        pbar = tq(range(2))
+        pbar.set_description("chunk")
+        pbar.set_postfix(step=1)
+        pbar.refresh()
+        tq.write("ok")
+
+        fake_mi_clear = MagicMock()
+        fake_torch_mps = MagicMock()
+        fake_torch_mps.cuda.is_available.return_value = False
+        fake_torch_mps.backends.mps.is_available.return_value = True
+        with patch.dict(sys.modules, {"torch": fake_torch_mps}):
+            lsr._release_chunk_memory(fake_mi_clear)
+        fake_mi_clear.clear_gpu_cache.assert_called_once()
+        fake_torch_mps.mps.empty_cache.assert_called_once()
+
+    # ── Fix 2: LocalJobProcessor hybrid routing & tqdm filtering ─────────────
+
+    def test_local_processor_hybrid_routing_use_soundfile_and_tqdm_filtering(self):
+        """Routes <=600s to CLI + --use_soundfile, >600s to streaming runner, filters tqdm bars, preserves errors."""
+        self.assertFalse(LocalJobProcessor._should_use_streaming(600.0, ""))
+        self.assertTrue(LocalJobProcessor._should_use_streaming(600.1, ""))
+
+        # Zero-duration file-size fallback + exact FLAC STREAMINFO duration read
+        small_f = os.path.join(self.tmp_dir, "small.flac")
+        with open(small_f, "wb") as f:
+            f.write(b"0" * 1024)
+        self.assertFalse(LocalJobProcessor._should_use_streaming(0.0, small_f))
+        with patch("os.path.getsize", return_value=65 * 1024 * 1024):
+            self.assertTrue(LocalJobProcessor._should_use_streaming(0.0, small_f))
+
+        # Small (<64 MiB) compressed FLAC whose STREAMINFO header reports 1800s (30 min @ 48 kHz)
+        speech_flac = os.path.join(self.tmp_dir, "speech_30m.flac")
+        sr = 48000
+        total_samples = 1800 * sr
+        packed = (sr << 44) | (1 << 41) | (15 << 36) | total_samples
+        flac_hdr = b"fLaC" + bytes([0x80, 0x00, 0x00, 34]) + (b"\x00" * 10) + packed.to_bytes(8, "big") + (b"\x00" * 16)
+        with open(speech_flac, "wb") as f:
+            f.write(flac_hdr)
+        self.assertAlmostEqual(LocalJobProcessor._read_flac_duration(speech_flac), 1800.0, places=3)
+        self.assertTrue(LocalJobProcessor._should_use_streaming(0.0, speech_flac))
+
+        # Helper to drive LocalJobProcessor.process_local_job end-to-end with mocked subprocess
+        def _run_job(duration, model_str, stdout_lines, returncode=0, create_output_cb=None):
+            cfg = ConfigManager()
+            cfg.appdata_dir = self.tmp_dir
+            cfg.config_path = os.path.join(self.tmp_dir, "config.json")
+            out_dir = os.path.join(self.tmp_dir, "out")
+            os.makedirs(out_dir, exist_ok=True)
+            cfg.set("output_folder", out_dir)
+            qm = QueueManager()
+            qm.app_data_dir = self.tmp_dir
+            qm.state_file = os.path.join(self.tmp_dir, "job_state.json")
+            proc_th = LocalJobProcessor(qm, cfg)
+            jid = qm.add_job("sample.mp4", mode="Local (GPU)", model=model_str, duration=duration)
+            job = qm.get_job(jid)
+            emitted_msgs = []
+            proc_th.progress_update.connect(lambda _id, m: emitted_msgs.append(m))
+            spawned_cmds = []
+            pad_calls = []
+
+            def fake_extract(media_p, flac_p, **kw):
+                with open(flac_p, "wb") as f:
+                    f.write(b"fLaC_FAKE")
+                return flac_p
+
+            def fake_popen(cmd, **kw):
+                spawned_cmds.append(cmd)
+                if create_output_cb:
+                    create_output_cb(cmd)
+                mp = MagicMock()
+                mp.pid = 7001
+                mp.returncode = returncode
+                mp.poll.return_value = returncode
+                mp.stdout.readline.side_effect = list(stdout_lines) + [""]
+                return mp
+
+            def fake_pad(src, dur, dst, **kw):
+                pad_calls.append((src, dur, dst))
+                return src  # return source to verify caller captures return value
+
+            remux_calls = []
+            def fake_remux(media_p, audio_p, out_p, *args, **kw):
+                remux_calls.append((media_p, audio_p, out_p))
+
+            with patch.object(DependencyManager, "has_local_engine", return_value=True), \
+                 patch.object(DependencyManager, "has_ffmpeg", return_value=True), \
+                 patch.object(DependencyManager, "get_engine_separator_exe", return_value="audio-separator.exe"), \
+                 patch.object(DependencyManager, "get_engine_python", return_value="env_python.exe"), \
+                 patch.object(DependencyManager, "get_engine_subprocess_env", return_value={"PYTHONUTF8": "1"}), \
+                 patch("local_processor.extract_audio", side_effect=fake_extract), \
+                 patch("local_processor.pad_or_trim_audio", side_effect=fake_pad), \
+                 patch("local_processor.remux_media", side_effect=fake_remux), \
+                 patch("subprocess.Popen", side_effect=fake_popen), \
+                 patch("process_tracker.register_process"), \
+                 patch("process_tracker.unregister_process"):
+                proc_th.process_local_job(jid, job)
+            return spawned_cmds, emitted_msgs, pad_calls, remux_calls
+
+        # Subtest A: Short file (300s) -> CLI + --use_soundfile
+        def _mk_cli_wav(cmd):
+            out_d = cmd[cmd.index("--output_dir") + 1]
+            with open(os.path.join(out_d, "audio_(Vocals)_Kim.wav"), "wb") as f:
+                f.write(b"RIFF_FAKE")
+
+        cmds, msgs, pad_c, remux_c = _run_job(
+            300.0,
+            "Fast (Kim Vocal 2)",
+            ["50%|█████     | 5/10 [00:01<00:01]\n", "100%|██████████| 10/10 [00:02<00:00]\n"],
+            create_output_cb=_mk_cli_wav,
+        )
+        self.assertEqual(len(cmds), 1)
+        self.assertIn("--use_soundfile", cmds[0])
+        self.assertTrue(any("Pass 1/2" in m and "50%" in m for m in msgs))
+
+        # Subtest B: Long file (900s) -> Streaming runner, single-pass EP_PROGRESS, passes streamed FLAC
+        def _mk_stream_flac(cmd):
+            out_f = cmd[cmd.index("--output") + 1]
+            with open(out_f, "wb") as f:
+                f.write(b"fLaC_VOCALS")
+
+        cmds_s, msgs_s, pad_s, remux_s = _run_job(
+            900.0,
+            "Fast (Kim Vocal 2)",
+            [
+                "INFO: noise 88% should be ignored in streaming mode\n",
+                "EP_PROGRESS: 0%\n",
+                "EP_PROGRESS: 42%\n",
+                "EP_PROGRESS: 100%\n",
+            ],
+            create_output_cb=_mk_stream_flac,
+        )
+        self.assertEqual(len(cmds_s), 1)
+        self.assertEqual(cmds_s[0][0], "env_python.exe")
+        self.assertEqual(cmds_s[0][1], "-u")
+        self.assertTrue(cmds_s[0][2].endswith("local_stream_runner.py"))
+        self.assertIn("Processing audio... 42%", msgs_s)
+        self.assertFalse(any("88%" in m for m in msgs_s))
+        self.assertFalse(any("Pass " in m for m in msgs_s))
+        self.assertTrue(pad_s[0][0].endswith("vocals_isolated.flac"))
+        # remux_media received the return value of pad_or_trim_audio!
+        self.assertEqual(remux_s[0][1], pad_s[0][0])
+
+        # Subtest C: CLI failure buried under 1,500 tqdm lines -> tqdm lines filtered out, real traceback preserved!
+        tqdm_spam = [f"{i % 100:3d}%|█████     | {i}/1500 [00:01<00:01]\n" for i in range(1500)]
+        tqdm_spam.append("numpy._core._exceptions._ArrayMemoryError: Unable to allocate 2.05 GiB\n")
+        i18n.set_language("en")
+        with self.assertRaises(RuntimeError) as ctx:
+            _run_job(300.0, "Fast (Kim Vocal 2)", tqdm_spam, returncode=1)
+        err_txt = str(ctx.exception)
+        self.assertIn("RAM", err_txt)
+        self.assertIn("_ArrayMemoryError", err_txt)
+        self.assertNotIn("50%|█████", err_txt)
+
+        # Subtest D: Error message glued directly onto a tqdm progress line (no newline before stderr) must NOT be dropped
+        glued_lines = [
+            " 45%|████▌     | 633/1407 [04:12<05:08, 2.51it/s]RuntimeError: CUDA out of memory\n",
+        ]
+        with self.assertRaises(RuntimeError) as ctx_glued:
+            _run_job(300.0, "Fast (Kim Vocal 2)", glued_lines, returncode=1)
+        self.assertIn("VRAM", str(ctx_glued.exception))
+        self.assertIn("CUDA out of memory", str(ctx_glued.exception))
+
+    # ── Fix 2: pad_or_trim_audio RF64 + mismatched-extension fallback ────────
+
+    def test_pad_or_trim_audio_zero_duration_rf64_and_mismatched_extension_fallback(self):
+        """target_duration<=0 appends -rf64 auto for .wav and returns source path on mismatched-ext fallback."""
+        import media_engine
+
+        src_flac = os.path.join(self.tmp_dir, "vocals_isolated.flac")
+        dst_wav = os.path.join(self.tmp_dir, "clean_padded.wav")
+        with open(src_flac, "wb") as f:
+            f.write(b"fLaC_DATA")
+
+        # Subtest A: normal zero-duration passthrough includes -c:a pcm_s16le -rf64 auto
+        captured_cmd = []
+        with patch("media_engine.DependencyManager.get_executable", return_value="ffmpeg.exe"), \
+             patch("media_engine._run_ffmpeg_abortable", side_effect=lambda cmd, **kw: captured_cmd.extend(cmd)):
+            out = media_engine.pad_or_trim_audio(src_flac, 0.0, dst_wav)
+        self.assertEqual(out, dst_wav)
+        self.assertIn("-rf64", captured_cmd)
+        self.assertIn("auto", captured_cmd)
+        self.assertIn("pcm_s16le", captured_cmd)
+
+        # Subtest B: FFmpeg fails on mismatched extension (.flac -> .wav) -> returns src_flac, does NOT copy .flac bytes to .wav
+        with patch("media_engine.DependencyManager.get_executable", return_value="ffmpeg.exe"), \
+             patch("media_engine._run_ffmpeg_abortable", side_effect=RuntimeError("ffmpeg error")):
+            out = media_engine.pad_or_trim_audio(src_flac, 0.0, dst_wav)
+        self.assertEqual(out, src_flac)
+        self.assertFalse(os.path.exists(dst_wav))
+
+    # ── Fix 2: classify_local_error RAM OOM, ORT VRAM OOM, & tail truncation ─
+
+    def test_classify_local_error_ram_oom_ort_vram_oom_and_tail_truncation(self):
+        """Classifies host RAM OOM, ORT CUDA VRAM OOM, skips tqdm bars, and truncates long tails."""
+        i18n.set_language("en")
+
+        # ORT CUDA VRAM OOM signatures
+        for sig in (
+            "onnxruntime::BFCArena::AllocateRawInternal failed to allocate",
+            "RuntimeError: cudaMalloc failed with status 2",
+            "cudaErrorMemoryAllocation: out of device memory",
+        ):
+            summary, _ = classify_local_error(sig)
+            self.assertIn("VRAM", summary)
+
+        # Host RAM OOM signatures (EN & AR), including PyTorch DefaultCPUAllocator variants
+        for sig in (
+            "numpy._core._exceptions._ArrayMemoryError: Unable to allocate 2.05 GiB",
+            "MemoryError: unable to allocate array",
+            "OSError: Cannot allocate memory",
+            "RuntimeError: DefaultCPUAllocator: can't allocate memory: you tried to allocate 2203975680 bytes.",
+            "RuntimeError: [enforce fail at alloc_cpu.cpp:114] data. DefaultCPUAllocator: not enough memory: you tried to allocate 2203975680 bytes.",
+            "RuntimeError: std::bad_alloc",
+        ):
+            i18n.set_language("en")
+            summary_en, _ = classify_local_error(sig)
+            self.assertIn("RAM", summary_en)
+            i18n.set_language("ar")
+            summary_ar, _ = classify_local_error(sig)
+            self.assertIn("RAM", summary_ar)
+
+        # Long (>220 char) error line + trailing tqdm bar -> skips tqdm and truncates tail to 220 chars
+        i18n.set_language("en")
+        long_err = "BatchSeparationError: " + ("x" * 280)
+        raw_log = f"{long_err}\n100%|██████████| 1407/1407 [09:54<00:00, 2.37it/s]\n"
+        summary, _ = classify_local_error(raw_log)
+        self.assertIn("BatchSeparationError:", summary)
+        tail_part = summary.split("\n\n", 1)[1]
+        self.assertEqual(len(tail_part), 220)
+        self.assertTrue(tail_part.endswith("..."))
+
+        # Generic error glued directly after tqdm bar must keep the error text as tail
+        glued_generic = " 45%|████▌     | 633/1407 [04:12<05:08, 2.51it/s]ValueError: bad channel layout\n"
+        summary_glued, _ = classify_local_error(glued_generic)
+        self.assertIn("ValueError: bad channel layout", summary_glued)
+
+    # ── Fix 2: worker/worker.py use_soundfile=True & CUDA checks intact ──────
+
+    def test_cloud_worker_uses_soundfile_and_preserves_cuda_guards(self):
+        """worker/worker.py passes use_soundfile=True while keeping Kaggle CUDAExecutionProvider checks intact."""
+        worker_path = os.path.join(root_dir, "worker", "worker.py")
+        with open(worker_path, "r", encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn("use_soundfile=True", src)
+        self.assertIn("CUDAExecutionProvider", src)
+        self.assertIn("model_session.get_providers()", src)
+
+    def test_local_abort_releases_open_windows_file_handles_and_cleans_temp_dir(self):
+        """_handle_local_abort waits for killed child process so open file handles do not leak temp_dir on Windows."""
+        cfg = ConfigManager()
+        cfg.appdata_dir = self.tmp_dir
+        cfg.config_path = os.path.join(self.tmp_dir, "config.json")
+        qm = QueueManager()
+        qm.app_data_dir = self.tmp_dir
+        qm.state_file = os.path.join(self.tmp_dir, "job_state.json")
+        proc_th = LocalJobProcessor(qm, cfg)
+        jid = qm.add_job("long_movie.mkv", mode="Local (GPU)", model="Fast (Kim Vocal 2)", duration=1800.0)
+        temp_dir = os.path.join(self.tmp_dir, "temp", jid)
+        os.makedirs(temp_dir, exist_ok=True)
+        locked_file = os.path.join(temp_dir, "vocals_isolated.flac")
+
+        # Spawn a real Python subprocess holding an exclusive/open write handle on vocals_isolated.flac
+        child_script = (
+            "import sys, time\n"
+            "f = open(sys.argv[1], 'wb')\n"
+            "f.write(b'fLaC_STREAMING')\n"
+            "f.flush()\n"
+            "print('READY', flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        child = subprocess.Popen(
+            [sys.executable, "-u", "-c", child_script, locked_file],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        try:
+            ready = child.stdout.readline().strip()
+            self.assertEqual(ready, "READY")
+            proc_th.current_process = child
+            proc_th.current_job_id = jid
+            qm.abort_job(jid)
+            proc_th._handle_local_abort(jid, temp_dir)
+            self.assertFalse(os.path.exists(temp_dir), "temp_dir should be completely deleted after abort")
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=3)
+            if child.stdout:
+                child.stdout.close()
+
+    # ── Validated Multi-PATH FFmpeg/FFprobe Discovery & Version Gate ─────────
+
+    def test_get_executable_skips_shadowed_2013_ffmpeg_and_resolves_modern_candidate(self):
+        """Multi-PATH discovery skips shadowed 2013 FFmpeg/FFprobe (libavformat 55) and finds newer PATH candidate."""
+        ext = ".exe" if sys.platform == "win32" else ""
+        old_dir = os.path.join(self.tmp_dir, "Python314", "Scripts")
+        new_dir = os.path.join(self.tmp_dir, "WinGet", "Links")
+        empty_bin = os.path.join(self.tmp_dir, "managed_bin")
+        os.makedirs(old_dir, exist_ok=True)
+        os.makedirs(new_dir, exist_ok=True)
+        os.makedirs(empty_bin, exist_ok=True)
+
+        old_ff = os.path.join(old_dir, f"ffmpeg{ext}")
+        new_ff = os.path.join(new_dir, f"ffmpeg{ext}")
+        old_fp = os.path.join(old_dir, f"ffprobe{ext}")
+        new_fp = os.path.join(new_dir, f"ffprobe{ext}")
+        for p in (old_ff, new_ff, old_fp, new_fp):
+            with open(p, "wb") as f:
+                f.write(b"fake_binary")
+            if sys.platform != "win32":
+                os.chmod(p, 0o755)
+
+        ver_2013 = (
+            "ffmpeg version N-55702-g920046a\n"
+            "built on Aug 21 2013 18:10:00 with gcc 4.7.3 (GCC)\n"
+            "libavutil      52. 42.100 / 52. 42.100\n"
+            "libavcodec     55. 29.100 / 55. 29.100\n"
+            "libavformat    55. 14.101 / 55. 14.101\n"
+        )
+        ver_2026 = (
+            "ffmpeg version 8.1.2-full_build-www.gyan.dev\n"
+            "libavutil      60. 26.102 / 60. 26.102\n"
+            "libavcodec     62. 28.102 / 62. 28.102\n"
+            "libavformat    62. 12.102 / 62. 12.102\n"
+        )
+
+        probed_paths = []
+
+        def fake_run(cmd, **kwargs):
+            self.assertEqual(cmd[1], "-version")
+            self.assertEqual(kwargs.get("stdin"), subprocess.DEVNULL)
+            self.assertEqual(kwargs.get("timeout"), 2.0)
+            exe = os.path.normcase(os.path.abspath(cmd[0]))
+            probed_paths.append(exe)
+            if exe in (os.path.normcase(os.path.abspath(old_ff)), os.path.normcase(os.path.abspath(old_fp))):
+                return subprocess.CompletedProcess(cmd, 0, stdout=ver_2013, stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout=ver_2026, stderr="")
+
+        # Include duplicate PATH entries with trailing slash and different casing to verify deduplication
+        dup_old = old_dir + os.sep
+        dup_old_case = old_dir.lower() if sys.platform == "win32" else old_dir
+        test_path = os.pathsep.join([old_dir, dup_old, dup_old_case, new_dir, new_dir + os.sep])
+
+        with patch.object(DependencyManager, "get_bin_dir", return_value=empty_bin), \
+             patch.object(DependencyManager, "get_appdata_dir", return_value=self.tmp_dir), \
+             patch.dict(os.environ, {"PATH": test_path}), \
+             patch("dependency_manager.subprocess.run", side_effect=fake_run):
+            resolved_ff = DependencyManager.get_executable("ffmpeg")
+            resolved_fp = DependencyManager.get_executable("ffprobe")
+            self.assertIsNotNone(resolved_ff)
+            self.assertIsNotNone(resolved_fp)
+            self.assertEqual(os.path.normcase(os.path.abspath(resolved_ff)), os.path.normcase(os.path.abspath(new_ff)))
+            self.assertEqual(os.path.normcase(os.path.abspath(resolved_fp)), os.path.normcase(os.path.abspath(new_fp)))
+            # Each unique candidate probed once despite duplicate PATH entries
+            self.assertEqual(probed_paths.count(os.path.normcase(os.path.abspath(old_ff))), 1)
+            self.assertEqual(probed_paths.count(os.path.normcase(os.path.abspath(new_ff))), 1)
+
+    def test_ffmpeg_version_gate_rejects_shared_lib_runtime_mismatch_and_malformed_output(self):
+        """Version gate requires BOTH compile-time and runtime libavformat >= 58 and libavcodec >= 58."""
+        # Valid boundary (58 / 58)
+        self.assertTrue(DependencyManager._parse_ffmpeg_version_compatible(
+            "libavcodec     58.134.100 / 58.134.100\nlibavformat    58. 76.100 / 58. 76.100\n"
+        ))
+        # Runtime mismatch on libavformat (compile 58 / runtime 57) -> REJECT
+        self.assertFalse(DependencyManager._parse_ffmpeg_version_compatible(
+            "libavcodec     58.134.100 / 58.134.100\nlibavformat    58. 76.100 / 57. 83.100\n"
+        ))
+        # Runtime mismatch on libavcodec (compile 59 / runtime 57) -> REJECT
+        self.assertFalse(DependencyManager._parse_ffmpeg_version_compatible(
+            "libavcodec     59. 37.100 / 57.107.100\nlibavformat    59. 27.100 / 59. 27.100\n"
+        ))
+        # Compile-time too old on libavformat (compile 57 / runtime 58) -> REJECT
+        self.assertFalse(DependencyManager._parse_ffmpeg_version_compatible(
+            "libavcodec     58.134.100 / 58.134.100\nlibavformat    57. 83.100 / 58. 76.100\n"
+        ))
+        # Missing libavcodec line -> REJECT
+        self.assertFalse(DependencyManager._parse_ffmpeg_version_compatible(
+            "libavformat    62. 12.102 / 62. 12.102\n"
+        ))
+        # Empty / non-ffmpeg output -> REJECT
+        self.assertFalse(DependencyManager._parse_ffmpeg_version_compatible(""))
+        self.assertFalse(DependencyManager._parse_ffmpeg_version_compatible("random tool v9.9.9"))
+
+    def test_executable_stat_cache_hit_invalidation_and_downloader_clear_without_running_version(self):
+        """Stat cache avoids repeat probes, invalidates on file change or clear_executable_cache(), and FFmpegDownloader clears cache without running -version."""
+        ext = ".exe" if sys.platform == "win32" else ""
+        bin_dir = os.path.join(self.tmp_dir, "bin")
+        os.makedirs(bin_dir, exist_ok=True)
+        ff_path = os.path.join(bin_dir, f"ffmpeg{ext}")
+        with open(ff_path, "wb") as f:
+            f.write(b"old_binary_v1")
+        if sys.platform != "win32":
+            os.chmod(ff_path, 0o755)
+
+        ver_old = "libavcodec 55. 29.100 / 55. 29.100\nlibavformat 55. 14.101 / 55. 14.101\n"
+        ver_new = "libavcodec 62. 28.102 / 62. 28.102\nlibavformat 62. 12.102 / 62. 12.102\n"
+        state = {"output": ver_old, "calls": 0}
+
+        def fake_run(cmd, **kwargs):
+            state["calls"] += 1
+            return subprocess.CompletedProcess(cmd, 0, stdout=state["output"], stderr="")
+
+        with patch.object(DependencyManager, "get_bin_dir", return_value=bin_dir), \
+             patch.object(DependencyManager, "get_appdata_dir", return_value=self.tmp_dir), \
+             patch("shutil.which", return_value=None), \
+             patch.dict(os.environ, {"PATH": ""}), \
+             patch("dependency_manager.subprocess.run", side_effect=fake_run):
+            # 1st probe: old binary fails and is cached
+            self.assertIsNone(DependencyManager.get_executable("ffmpeg"))
+            self.assertEqual(state["calls"], 1)
+            # 2nd probe: hits stat cache, zero extra subprocess calls
+            self.assertIsNone(DependencyManager.get_executable("ffmpeg"))
+            self.assertEqual(state["calls"], 1)
+
+            # Mutate file size/mtime -> stat cache key changes -> re-probes automatically
+            state["output"] = ver_new
+            with open(ff_path, "wb") as f:
+                f.write(b"new_binary_v2_larger_payload")
+            self.assertEqual(DependencyManager.get_executable("ffmpeg"), ff_path)
+            self.assertEqual(state["calls"], 2)
+            # Subsequent call hits cache again
+            self.assertEqual(DependencyManager.get_executable("ffmpeg"), ff_path)
+            self.assertEqual(state["calls"], 2)
+
+            # Explicit clear_executable_cache() forces fresh probe
+            DependencyManager.clear_executable_cache()
+            self.assertEqual(DependencyManager.get_executable("ffmpeg"), ff_path)
+            self.assertEqual(state["calls"], 3)
+
+        # FFmpegDownloader.run() clears executable cache after atomic replace WITHOUT calling -version
+        good_zip = os.path.join(self.tmp_dir, "ff_cache_test.zip")
+        with zipfile.ZipFile(good_zip, "w") as zf:
+            zf.writestr("ffmpeg-build/bin/ffmpeg.exe", b"MZ_NEW_FFMPEG")
+            zf.writestr("ffmpeg-build/bin/ffprobe.exe", b"MZ_NEW_FFPROBE")
+
+        DependencyManager._executable_cache[("ffmpeg", "stale", 1, 1)] = False
+        dl = FFmpegDownloader()
+        dl_res = []
+        dl.finished_download.connect(lambda ok, msg: dl_res.append((ok, msg)))
+        with patch("sys.platform", "win32"), \
+             patch.object(DependencyManager, "get_bin_dir", return_value=bin_dir), \
+             patch.object(DependencyManager, "get_appdata_dir", return_value=self.tmp_dir), \
+             patch.object(dl, "_download_file", side_effect=lambda url, dst, **kw: shutil.copyfile(good_zip, dst)), \
+             patch("dependency_manager.subprocess.run") as mock_ver_run:
+            dl.run()
+        self.assertEqual(dl_res, [(True, "Success")])
+        self.assertEqual(len(DependencyManager._executable_cache), 0)
+        mock_ver_run.assert_not_called()
+
+    def test_get_executable_single_arg_shutil_which_mock_tolerance(self):
+        """get_executable tolerates single-arg shutil.which mocks without raising TypeError."""
+        ext = ".exe" if sys.platform == "win32" else ""
+        fake_dir = os.path.join(self.tmp_dir, "single_arg_bin")
+        os.makedirs(fake_dir, exist_ok=True)
+        fake_ff = os.path.join(fake_dir, f"ffmpeg{ext}")
+        with open(fake_ff, "wb") as f:
+            f.write(b"mock_ffmpeg")
+
+        empty_bin = os.path.join(self.tmp_dir, "empty_managed_bin")
+        os.makedirs(empty_bin, exist_ok=True)
+
+        # Single-arg mock returning valid candidate
+        with patch.object(DependencyManager, "get_bin_dir", return_value=empty_bin), \
+             patch.object(DependencyManager, "get_appdata_dir", return_value=self.tmp_dir), \
+             patch("shutil.which", side_effect=lambda cmd: fake_ff if cmd == "ffmpeg" else None), \
+             patch.object(DependencyManager, "_is_compatible_ffmpeg_binary", return_value=True), \
+             patch.dict(os.environ, {"PATH": fake_dir}):
+            self.assertEqual(DependencyManager.get_executable("ffmpeg"), fake_ff)
+
+        # Single-arg mock returning incompatible candidate -> gracefully breaks PATH loop without TypeError
+        with patch("sys.platform", "win32"), \
+             patch.object(DependencyManager, "get_bin_dir", return_value=empty_bin), \
+             patch.object(DependencyManager, "get_appdata_dir", return_value=self.tmp_dir), \
+             patch("shutil.which", side_effect=lambda cmd: fake_ff if cmd == "ffmpeg" else None), \
+             patch.object(DependencyManager, "_is_compatible_ffmpeg_binary", return_value=False), \
+             patch.dict(os.environ, {"PATH": fake_dir}):
+            self.assertIsNone(DependencyManager.get_executable("ffmpeg"))
+
+    def test_ffmpeg_missing_and_incompatible_error_classification_and_mainwindow_cache_clear(self):
+        """Covers ffprobe missing, incompatible flag errors, no classify_local_error pollution, and MainWindow.on_job_error cache clear."""
+        # is_ffmpeg_missing_error covers both ffmpeg and ffprobe
+        self.assertTrue(is_ffmpeg_missing_error("ffprobe is missing. Please restart the app to install it."))
+        self.assertTrue(is_ffmpeg_missing_error("ffprobe is not installed"))
+        self.assertTrue(is_ffmpeg_missing_error("FileNotFoundError: [WinError 2] ffprobe not found"))
+        self.assertTrue(is_ffmpeg_missing_error("FFmpeg is missing"))
+        # Must NOT match generic unrecognized option
+        self.assertFalse(is_ffmpeg_missing_error("Unrecognized option 'disposition:a:0'."))
+        self.assertFalse(is_ffmpeg_missing_error("Unrecognized option 'foo'."))
+
+        # is_ffmpeg_incompatible_error matches only EarPurifier flags alongside 'unrecognized option'
+        self.assertTrue(is_ffmpeg_incompatible_error("Unrecognized option 'disposition:a:0'.\nError splitting the argument list"))
+        self.assertTrue(is_ffmpeg_incompatible_error("Failed to pad/trim audio: Unrecognized option 'rf64'."))
+        self.assertTrue(is_ffmpeg_incompatible_error("Unrecognized option 'avoid_negative_ts'."))
+        self.assertFalse(is_ffmpeg_incompatible_error("Unrecognized option 'totally_unrelated_flag'."))
+        self.assertFalse(is_ffmpeg_incompatible_error("disposition:a:0 invalid value"))
+
+        # classify_local_error must NOT misclassify generic unrecognized option as FFmpeg missing
+        i18n.set_language("en")
+        summary, _ = classify_local_error("audio-separator: error: unrecognized option '--unknown'")
+        self.assertNotIn("FFmpeg was not found", summary)
+
+        # MainWindow.on_job_error clears executable cache BEFORE calling check_ffmpeg()
+        call_order = []
+        with patch.object(MainWindow, "init_threads"), \
+             patch.object(MainWindow, "start_auto_update_check"), \
+             patch.object(DependencyManager, "has_ffmpeg", return_value=True), \
+             patch.object(DependencyManager, "has_local_engine", return_value=True), \
+             patch.object(DependencyManager, "needs_gpu_engine_upgrade", return_value=False):
+            win = MainWindow()
+            try:
+                with patch.object(QMessageBox, "exec"), \
+                     patch.object(QMessageBox, "critical"), \
+                     patch.object(DependencyManager, "clear_executable_cache", side_effect=lambda: call_order.append("clear")), \
+                     patch.object(win, "check_ffmpeg", side_effect=lambda: call_order.append("check")):
+                    win.on_job_error(
+                        "jid-1",
+                        "Failed to remux movie.mkv: Unrecognized option 'disposition:a:0'.\n\n--- Details ---\nUnrecognized option 'disposition:a:0'.",
+                    )
+                self.assertEqual(call_order, ["clear", "check"])
+
+                call_order.clear()
+                with patch.object(QMessageBox, "exec"), \
+                     patch.object(QMessageBox, "critical"), \
+                     patch.object(DependencyManager, "clear_executable_cache", side_effect=lambda: call_order.append("clear")), \
+                     patch.object(win, "check_ffmpeg", side_effect=lambda: call_order.append("check")):
+                    win.on_job_error("jid-2", "ffprobe is missing. Please restart the app to install it.")
+                self.assertEqual(call_order, ["clear", "check"])
+            finally:
+                win.close()
+
+        # Verify updated i18n overlay strings exist in both languages with 100% key parity
+        self.assertEqual(set(i18n.TRANSLATIONS["ar"].keys()), set(i18n.TRANSLATIONS["en"].keys()))
+        self.assertIn("Outdated", i18n.TRANSLATIONS["en"]["ffmpeg_title"])
+        self.assertIn("قديمة", i18n.TRANSLATIONS["ar"]["ffmpeg_title"])
+
+        # Verify DownloadOverlayWidget enables word-wrap on updated bilingual ffmpeg_title & ffmpeg_desc
+        from ui.overlay_widgets import DownloadOverlayWidget
+        for lang in ("en", "ar"):
+            i18n.set_language(lang)
+            overlay = DownloadOverlayWidget(
+                i18n.t("ffmpeg_title"), i18n.t("ffmpeg_desc"), i18n.t("ffmpeg_btn_download")
+            )
+            self.assertTrue(overlay.lbl_title.wordWrap())
+            self.assertTrue(overlay.lbl_desc.wordWrap())
+            overlay.close()
+
+    def test_get_executable_windows_curdir_shadowing_and_transient_winerror32_not_cached(self):
+        """Windows os.curdir broken ffmpeg.exe does not block PATH discovery, and WinError 32 does not poison cache."""
+        ext = ".exe" if sys.platform == "win32" else ""
+        cwd_dir = os.path.join(self.tmp_dir, "cwd_shadow")
+        good_dir = os.path.join(self.tmp_dir, "good_path_bin")
+        empty_bin = os.path.join(self.tmp_dir, "empty_bin_curdir")
+        os.makedirs(cwd_dir, exist_ok=True)
+        os.makedirs(good_dir, exist_ok=True)
+        os.makedirs(empty_bin, exist_ok=True)
+
+        cwd_ff = os.path.join(cwd_dir, f"ffmpeg{ext}")
+        good_ff = os.path.join(good_dir, f"ffmpeg{ext}")
+        for p in (cwd_ff, good_ff):
+            with open(p, "wb") as f:
+                f.write(b"fake_bin")
+            if sys.platform != "win32":
+                os.chmod(p, 0o755)
+
+        ver_old = "libavcodec 55. 29.100 / 55. 29.100\nlibavformat 55. 14.101 / 55. 14.101\n"
+        ver_new = "libavcodec 62. 28.102 / 62. 28.102\nlibavformat 62. 12.102 / 62. 12.102\n"
+
+        # Part A: Windows os.curdir shadowing
+        if sys.platform == "win32":
+            orig_cwd = os.getcwd()
+            try:
+                os.chdir(cwd_dir)
+
+                def fake_run_curdir(cmd, **kwargs):
+                    exe = os.path.normcase(os.path.abspath(cmd[0]))
+                    if exe == os.path.normcase(os.path.abspath(cwd_ff)):
+                        return subprocess.CompletedProcess(cmd, 0, stdout=ver_old, stderr="")
+                    return subprocess.CompletedProcess(cmd, 0, stdout=ver_new, stderr="")
+
+                with patch.object(DependencyManager, "get_bin_dir", return_value=empty_bin), \
+                     patch.object(DependencyManager, "get_appdata_dir", return_value=self.tmp_dir), \
+                     patch.dict(os.environ, {"PATH": good_dir}), \
+                     patch("dependency_manager.subprocess.run", side_effect=fake_run_curdir):
+                    resolved = DependencyManager.get_executable("ffmpeg")
+                self.assertIsNotNone(resolved)
+                self.assertEqual(
+                    os.path.normcase(os.path.abspath(resolved)),
+                    os.path.normcase(os.path.abspath(good_ff)),
+                )
+            finally:
+                os.chdir(orig_cwd)
+
+        # Part B: Transient WinError 32 sharing violation must NOT poison _executable_cache
+        DependencyManager.clear_executable_cache()
+        attempts = {"n": 0}
+
+        def fake_run_win32_lock(cmd, **kwargs):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                err = PermissionError("sharing violation")
+                err.winerror = 32
+                raise err
+            return subprocess.CompletedProcess(cmd, 0, stdout=ver_new, stderr="")
+
+        with patch.object(DependencyManager, "get_bin_dir", return_value=good_dir), \
+             patch.object(DependencyManager, "get_appdata_dir", return_value=self.tmp_dir), \
+             patch("shutil.which", return_value=None), \
+             patch.dict(os.environ, {"PATH": ""}), \
+             patch("dependency_manager.subprocess.run", side_effect=fake_run_win32_lock):
+            # 1st attempt hits transient WinError 32 -> returns None without caching False
+            self.assertIsNone(DependencyManager.get_executable("ffmpeg"))
+            self.assertEqual(len(DependencyManager._executable_cache), 0)
+            # 2nd attempt succeeds once AV lock clears
+            self.assertEqual(DependencyManager.get_executable("ffmpeg"), good_ff)
+            self.assertEqual(attempts["n"], 2)
+
+    def test_mainwindow_add_media_mid_session_ffprobe_missing_clears_cache_and_checks_ffmpeg(self):
+        """Mid-session ffprobe missing error during add_media clears executable cache and calls check_ffmpeg once."""
+        from media_engine import MediaEngineError
+
+        call_order = []
+        with patch.object(MainWindow, "init_threads"), \
+             patch.object(MainWindow, "start_auto_update_check"), \
+             patch.object(DependencyManager, "has_ffmpeg", return_value=True), \
+             patch.object(DependencyManager, "has_local_engine", return_value=True), \
+             patch.object(DependencyManager, "needs_gpu_engine_upgrade", return_value=False):
+            win = MainWindow()
+            try:
+                with patch("ui.main_window.QFileDialog.getOpenFileNames", return_value=(["a.mkv", "b.mkv"], "")), \
+                     patch("ui.main_window.probe_container", side_effect=MediaEngineError("ffprobe is missing. Please restart the app to install it.")) as mock_probe, \
+                     patch.object(QMessageBox, "warning") as mock_warn, \
+                     patch.object(DependencyManager, "clear_executable_cache", side_effect=lambda: call_order.append("clear")), \
+                     patch.object(win, "check_ffmpeg", side_effect=lambda: call_order.append("check")):
+                    win.add_media("Local (GPU)")
+
+                # Should stop after first missing-ffprobe error, clear cache, and trigger check_ffmpeg
+                self.assertEqual(mock_probe.call_count, 1)
+                self.assertEqual(mock_warn.call_count, 1)
+                self.assertEqual(call_order, ["clear", "check"])
             finally:
                 win.close()
 

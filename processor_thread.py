@@ -552,7 +552,7 @@ class JobProcessor(QThread):
                 
             padded_wav = os.path.join(temp_dir, "clean_padded.wav")
             try:
-                pad_or_trim_audio(downloaded_wav, orig_duration, padded_wav, abort_check=is_aborted)
+                padded_wav = pad_or_trim_audio(downloaded_wav, orig_duration, padded_wav, abort_check=is_aborted)
             except Exception:
                 if is_aborted():
                     self._handle_abort(job_id, kernel_id, dataset_id, temp_dir, bridge)

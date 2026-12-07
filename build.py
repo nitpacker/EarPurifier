@@ -48,6 +48,7 @@ def main():
     main_script = os.path.join(root_dir, "main.py")
     assets_dir = os.path.join(root_dir, "assets")
     worker_dir = os.path.join(root_dir, "worker")
+    runner_file = os.path.join(root_dir, "local_stream_runner.py")
 
     build_cmd = [
         target_python, "-m", "PyInstaller",
@@ -59,6 +60,8 @@ def main():
         "--add-data", f"{assets_dir}{os.pathsep}src/assets",
         "--add-data", f"{worker_dir}{os.pathsep}worker",
         "--add-data", f"{worker_dir}{os.pathsep}src/worker",
+        "--add-data", f"{runner_file}{os.pathsep}.",
+        "--hidden-import", "local_stream_runner",
         "--hidden-import", "loguru",
         "--hidden-import", "PySide6",
         "--hidden-import", "ui",

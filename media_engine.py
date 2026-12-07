@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import shutil
 import subprocess
@@ -29,6 +30,123 @@ _VALID_DISPOSITIONS = {
     "clean_effects", "attached_pic", "captions", "descriptions",
     "dependent", "metadata",
 }
+
+_FFMPEG_BANNER_LINE_RE = re.compile(
+    r"^(?:"
+    r"(?:ffmpeg|ffprobe)\s+version\b"
+    r"|built\s+(?:on|with)\b"
+    r"|configuration:"
+    r"|lib(?:avutil|avcodec|avformat|avdevice|avfilter|swscale|swresample|postproc)\s+\d+\."
+    r"|copyright\s*\(c\)"
+    r"|press\s+\[q\]\s+to\s+stop"
+    r"|exiting\s+with\s+exit\s+code\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_FFMPEG_PROGRESS_LINE_RE = re.compile(
+    r"^(?:frame=\s*\d+|L?size=\s*\S+.*?\btime=)",
+    re.IGNORECASE,
+)
+
+_FFMPEG_STATS_TRAILER_RE = re.compile(
+    r"^(?:\[out#\d+[^\]]*\]\s*)?video:\S+\s+audio:\S+",
+    re.IGNORECASE,
+)
+
+
+def _split_ffmpeg_stderr_lines(stderr: Optional[str]) -> list:
+    if not stderr:
+        return []
+    if isinstance(stderr, (bytes, bytearray)):
+        stderr = stderr.decode("utf-8", errors="replace")
+    normalized = stderr.replace("\r\n", "\n")
+    lines = []
+    for raw_line in re.split(r"[\r\n]+", normalized):
+        stripped = raw_line.strip()
+        if stripped:
+            lines.append(stripped)
+    return lines
+
+
+def _extract_ffmpeg_error_summary(stderr: Optional[str], max_len: int = 300) -> str:
+    """
+    Extracts the most actionable error line from raw FFmpeg/FFprobe stderr,
+    filtering startup banner metadata and carriage-return progress lines while
+    deprioritizing bare 'Conversion failed!' trailers.
+    """
+    meaningful = []
+    fallback = []
+    for line in _split_ffmpeg_stderr_lines(stderr):
+        if _FFMPEG_BANNER_LINE_RE.match(line):
+            continue
+        if _FFMPEG_PROGRESS_LINE_RE.match(line):
+            continue
+        if _FFMPEG_STATS_TRAILER_RE.match(line):
+            continue
+        if line.lower() == "conversion failed!":
+            fallback.append(line)
+            continue
+        meaningful.append(line)
+
+    if meaningful:
+        summary = meaningful[-1]
+        if (
+            len(meaningful) >= 2
+            and summary.lower().startswith("error splitting the argument list")
+            and meaningful[-2].lower().startswith("unrecognized option")
+        ):
+            summary = meaningful[-2]
+    elif fallback:
+        summary = fallback[-1]
+    else:
+        return ""
+
+    if len(summary) > max_len:
+        if max_len > 3:
+            summary = summary[: max_len - 3] + "..."
+        else:
+            summary = summary[: max(0, max_len)]
+    return summary
+
+
+def _format_media_engine_error(prefix: str, stderr: Optional[str], max_details_chars: int = 4000) -> str:
+    """
+    Formats an actionable MediaEngineError message with an extracted summary
+    and a collapsible `--- Details ---` block (bounded to ~4,000 chars after
+    stripping progress spam) compatible with MainWindow.on_job_error().
+    """
+    cleaned_lines = [
+        line
+        for line in _split_ffmpeg_stderr_lines(stderr)
+        if not _FFMPEG_PROGRESS_LINE_RE.match(line)
+    ]
+    summary = _extract_ffmpeg_error_summary(stderr)
+    headline = f"{prefix}: {summary}" if summary else prefix
+    if not cleaned_lines or max_details_chars <= 0:
+        return headline
+
+    details = "\n".join(cleaned_lines)
+    if len(details) > max_details_chars:
+        trunc_prefix = "... (truncated)\n"
+        keep = max(0, max_details_chars - len(trunc_prefix))
+        details = trunc_prefix + details[-keep:] if keep else details[-max_details_chars:]
+    return f"{headline}\n\n--- Details ---\n{details}"
+
+
+def _cleanup_partial_output(output_path: str, *protected_paths: str) -> None:
+    """Removes a partially written output file unless it aliases a protected source path."""
+    if not output_path:
+        return
+    try:
+        out_abs = os.path.normcase(os.path.abspath(output_path))
+        for src in protected_paths:
+            if src and os.path.normcase(os.path.abspath(src)) == out_abs:
+                return
+        if os.path.exists(output_path):
+            os.remove(output_path)
+    except OSError:
+        pass
 
 def _run_ffmpeg_abortable(cmd: list, abort_check: Optional[Callable[[], bool]] = None, timeout: Optional[float] = None) -> subprocess.CompletedProcess:
     """
@@ -129,6 +247,11 @@ def get_duration(media_path: str) -> float:
         result = subprocess.run(cmd, **kwargs)
         duration_val = float(result.stdout.strip())
         return max(0.0, duration_val)
+    except subprocess.CalledProcessError as e:
+        summary = _extract_ffmpeg_error_summary(e.stderr)
+        detail = f"{e} ({summary})" if summary else str(e)
+        logger.error(f"ffprobe failed for {media_path}: {detail}")
+        raise MediaEngineError(f"Failed to get duration for {media_path}: {detail}") from e
     except (subprocess.SubprocessError, ValueError) as e:
         logger.error(f"ffprobe failed or timed out for {media_path}: {e}")
         raise MediaEngineError(f"Failed to get duration for {media_path}: {e}") from e
@@ -180,6 +303,11 @@ def probe_container(media_path: str) -> dict:
     try:
         result = subprocess.run(cmd, **kwargs)
         probe_data = json.loads(result.stdout)
+    except subprocess.CalledProcessError as e:
+        summary = _extract_ffmpeg_error_summary(e.stderr)
+        detail = f"{e} ({summary})" if summary else str(e)
+        logger.error(f"ffprobe failed for {media_path}: {detail}")
+        raise MediaEngineError(f"ffprobe failed for {media_path}: {detail}") from e
     except subprocess.SubprocessError as e:
         raise MediaEngineError(f"ffprobe failed for {media_path}: {e}") from e
     except json.JSONDecodeError as e:
@@ -256,15 +384,14 @@ def extract_audio(media_path: str, output_flac: str, stream_index: int = 0, abor
         _run_ffmpeg_abortable(cmd, abort_check=abort_check)
         return output_flac
     except JobAbortedError:
-        if os.path.exists(output_flac):
-            try:
-                os.remove(output_flac)
-            except OSError:
-                pass
+        _cleanup_partial_output(output_flac, media_path)
         raise
     except subprocess.CalledProcessError as e:
+        _cleanup_partial_output(output_flac, media_path)
         logger.error(f"ffmpeg extraction failed: {e.stderr}")
-        raise MediaEngineError(f"Failed to extract audio from {media_path}") from e
+        raise MediaEngineError(
+            _format_media_engine_error(f"Failed to extract audio from {media_path}", e.stderr)
+        ) from e
 
 def pad_or_trim_audio(audio_path: str, target_duration: float, output_path: str, abort_check: Optional[Callable[[], bool]] = None) -> str:
     """
@@ -278,18 +405,25 @@ def pad_or_trim_audio(audio_path: str, target_duration: float, output_path: str,
     if target_duration <= 0.0:
         logger.warning(f"Target duration is invalid ({target_duration}s). Skipping pad/trim to prevent audio destruction.")
         try:
-            cmd = [ffmpeg_exe, "-y", "-i", audio_path, output_path]
+            cmd = [ffmpeg_exe, "-y", "-i", audio_path]
+            if output_path.lower().endswith(".wav"):
+                cmd.extend(["-c:a", "pcm_s16le", "-rf64", "auto"])
+            cmd.append(output_path)
             _run_ffmpeg_abortable(cmd, abort_check=abort_check)
             return output_path
         except JobAbortedError:
-            if os.path.exists(output_path):
-                try:
-                    os.remove(output_path)
-                except OSError:
-                    pass
+            _cleanup_partial_output(output_path, audio_path)
             raise
         except Exception:
-            shutil.copyfile(audio_path, output_path)
+            if os.path.splitext(audio_path)[1].lower() != os.path.splitext(output_path)[1].lower():
+                _cleanup_partial_output(output_path, audio_path)
+                logger.warning(
+                    f"FFmpeg passthrough failed for mismatched extensions ({audio_path} -> {output_path}); "
+                    "returning source audio path directly."
+                )
+                return audio_path
+            if os.path.normcase(os.path.abspath(audio_path)) != os.path.normcase(os.path.abspath(output_path)):
+                shutil.copyfile(audio_path, output_path)
             return output_path
 
     current_duration = get_duration(audio_path)
@@ -314,15 +448,14 @@ def pad_or_trim_audio(audio_path: str, target_duration: float, output_path: str,
         _run_ffmpeg_abortable(cmd, abort_check=abort_check)
         return output_path
     except JobAbortedError:
-        if os.path.exists(output_path):
-            try:
-                os.remove(output_path)
-            except OSError:
-                pass
+        _cleanup_partial_output(output_path, audio_path)
         raise
     except subprocess.CalledProcessError as e:
+        _cleanup_partial_output(output_path, audio_path)
         logger.error(f"ffmpeg pad/trim failed: {e.stderr}")
-        raise MediaEngineError(f"Failed to pad/trim audio {audio_path}") from e
+        raise MediaEngineError(
+            _format_media_engine_error(f"Failed to pad/trim audio {audio_path}", e.stderr)
+        ) from e
 
 def get_fast_aac_encoder() -> str:
     """
@@ -406,7 +539,7 @@ def remux_media(
         encoders_to_try.append("aac")
 
     last_error = None
-    for enc in encoders_to_try:
+    for idx, enc in enumerate(encoders_to_try):
         cmd = [
             ffmpeg_exe, "-y",
             "-i", original_media,
@@ -467,19 +600,22 @@ def remux_media(
             _run_ffmpeg_abortable(cmd, abort_check=abort_check)
             return output_media
         except JobAbortedError:
-            if os.path.exists(output_media):
-                try:
-                    os.remove(output_media)
-                except OSError:
-                    pass
+            _cleanup_partial_output(output_media, original_media, clean_audio)
             raise
         except subprocess.CalledProcessError as e:
             last_error = e
-            logger.warning(f"Remuxing with encoder '{enc}' failed: {e.stderr}. Trying fallback...")
+            _cleanup_partial_output(output_media, original_media, clean_audio)
+            if idx < len(encoders_to_try) - 1:
+                logger.warning(f"Remuxing with encoder '{enc}' failed: {e.stderr}. Trying fallback...")
+            else:
+                logger.warning(f"Remuxing with encoder '{enc}' failed: {e.stderr}")
             continue
 
-    logger.error(f"ffmpeg remux failed: {last_error.stderr if last_error else 'Unknown error'}")
-    raise MediaEngineError(f"Failed to remux {original_media}") from last_error
+    stderr_text = last_error.stderr if last_error else ""
+    logger.error(f"ffmpeg remux failed: {stderr_text or 'Unknown error'}")
+    raise MediaEngineError(
+        _format_media_engine_error(f"Failed to remux {original_media}", stderr_text)
+    ) from last_error
 
 def remux_video(original_video: str, clean_audio: str, output_video: str) -> str:
     """

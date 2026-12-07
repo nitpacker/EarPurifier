@@ -170,8 +170,8 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "btn_select_track": "تأكيد الاختيار",
 
         # Overlays
-        "ffmpeg_title": "أدوات FFmpeg و FFprobe غير مثبتة",
-        "ffmpeg_desc": "يحتاج البرنامج هذه الأدوات ليعمل. سيقوم البرنامج بتحميلها تلقائيًا. هذه العملية مطلوبة فقط عند استخدام البرنامج لأول مرة",
+        "ffmpeg_title": "أدوات FFmpeg و FFprobe مفقودة أو قديمة",
+        "ffmpeg_desc": "يحتاج البرنامج إلى إصدار حديث من هذه الأدوات لمعالجة ملفات الوسائط. سيقوم البرنامج بتحميلها تلقائيًا (مرة واحدة فقط).",
         "ffmpeg_btn_download": "تنزيلها تلقائياً",
         "ffmpeg_status_failed": "فشل التنزيل: {message}",
         "engine_title": "محرك الذكاء الاصطناعي مطلوب",
@@ -252,6 +252,7 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "err_local_ffmpeg_missing": "لم يتم العثور على أداة FFmpeg المطلوبة لتنزيل النماذج ومعالجة الصوت. يرجى تنزيلها عند ظهور النافذة.",
         "err_local_vcredist_missing": "ينقص نظام Windows حزمة Microsoft Visual C++ Redistributable اللازمة لتشغيل المحرك المحلي.\n\nيرجى تنزيلها وتثبيتها من:\nhttps://aka.ms/vs/17/release/vc_redist.x64.exe\n\n(أعد تشغيل التطبيق بعد التثبيت)",
         "err_local_cuda_oom": "نفدت ذاكرة بطاقة الرسوميات (VRAM) مع هذا النموذج. جرّب اختيار MDX23C أو Kim Vocal 2 من الإعدادات، أو استخدم المحرك السحابي.",
+        "err_local_ram_oom": "نفدت ذاكرة الجهاز العشوائية (RAM) أثناء معالجة هذا الملف. جرّب إغلاق البرامج الأخرى أو استخدام المحرك السحابي.",
         "err_local_disk_full": "لا توجد مساحة تخزين كافية لإكمال العملية. يرجى تفريغ بعض المساحة والمحاولة مجدداً.",
         "err_local_checksum_mismatch": "يبدو أن الملف الذي تم تنزيله غير مكتمل أو تالف. يرجى المحاولة مجدداً.",
         "err_local_network_error": "حدث خطأ في الاتصال بالإنترنت أو انتهت المهلة أثناء التنزيل. يرجى التحقق من الاتصال والمحاولة مجدداً.",
@@ -407,8 +408,8 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "btn_select_track": "Select Track",
 
         # Overlays
-        "ffmpeg_title": "FFmpeg & FFprobe Not Installed",
-        "ffmpeg_desc": "EarPurifier checked your system but could not find these required tools. They are needed to work with media files. EarPurifier can download them for you.",
+        "ffmpeg_title": "FFmpeg & FFprobe Missing or Outdated",
+        "ffmpeg_desc": "EarPurifier checked your system but could not find a compatible up-to-date version of these required media tools. EarPurifier can download them automatically for you.",
         "ffmpeg_btn_download": "Download Automatically",
         "ffmpeg_status_failed": "Failed: {message}",
         "engine_title": "Engine Required",
@@ -489,6 +490,7 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "err_local_ffmpeg_missing": "FFmpeg was not found. EarPurifier needs FFmpeg to download models and process audio. Please download FFmpeg when prompted.",
         "err_local_vcredist_missing": "Your Windows system is missing the Microsoft Visual C++ Redistributable required to run the local AI engine.\n\nPlease download and install it from Microsoft:\nhttps://aka.ms/vs/17/release/vc_redist.x64.exe\n\n(Restart the app after installing)",
         "err_local_cuda_oom": "Your graphics card ran out of video memory (VRAM) for this model. Try switching to MDX23C or Kim Vocal 2 in Settings, or use the Cloud Engine.",
+        "err_local_ram_oom": "Your system ran out of memory (RAM) while processing this file. Try closing other applications or using the Cloud Engine.",
         "err_local_disk_full": "Not enough free disk space to complete this operation. Please free up storage space and try again.",
         "err_local_checksum_mismatch": "The downloaded file appears incomplete or corrupted. Please try downloading it again.",
         "err_local_network_error": "A network error or timeout occurred while downloading. Please check your internet connection and try again.",

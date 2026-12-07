@@ -70,7 +70,8 @@ def run_separation():
     separator = Separator(
         output_dir=OUTPUT_DIR,
         output_format="FLAC",
-        model_file_dir=model_dir
+        model_file_dir=model_dir,
+        use_soundfile=True,
     )
 
     # Load model (will download if not in model_dir)

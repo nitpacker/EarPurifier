@@ -32,7 +32,7 @@ try:
     from media_engine import probe_container
     from dependency_manager import (
         DependencyManager, FFmpegDownloader, EngineDownloader, ModelDownloader,
-        classify_local_error, is_ffmpeg_missing_error,
+        classify_local_error, is_ffmpeg_missing_error, is_ffmpeg_incompatible_error,
     )
     from logger_setup import setup_logger
     from i18n import t, is_rtl, set_language, apply_app_direction
@@ -45,7 +45,7 @@ except ImportError:
     from src.media_engine import probe_container
     from src.dependency_manager import (
         DependencyManager, FFmpegDownloader, EngineDownloader, ModelDownloader,
-        classify_local_error, is_ffmpeg_missing_error,
+        classify_local_error, is_ffmpeg_missing_error, is_ffmpeg_incompatible_error,
     )
     from src.logger_setup import setup_logger
     from src.i18n import t, is_rtl, set_language, apply_app_direction
@@ -433,7 +433,7 @@ class MainWindow(QMainWindow):
             return
         self.engine_overlay.set_downloading()
         self.engine_thread = EngineDownloader()
-        self.engine_thread.progress_update.connect(self.engine_overlay.progress.setValue)
+        self.engine_thread.progress_update.connect(self.engine_overlay.set_progress)
         self.engine_thread.status_update.connect(self.engine_overlay.set_status_message)
         self.engine_thread.finished_download.connect(self.on_engine_downloaded)
         self.engine_thread.start()
@@ -454,6 +454,11 @@ class MainWindow(QMainWindow):
 
     def start_gpu_engine_upgrade(self):
         if getattr(self, 'engine_thread', None) is not None and self.engine_thread.isRunning():
+            return
+
+        if not DependencyManager.needs_gpu_engine_upgrade():
+            if getattr(self, 'gpu_upgrade_banner', None) is not None:
+                self.gpu_upgrade_banner.setVisible(False)
             return
 
         # Refuse upgrade while a local job (pending or active) or model download is running
@@ -597,7 +602,10 @@ class MainWindow(QMainWindow):
                 box.setDetailedText(raw_details)
             box.exec()
 
-            if is_ffmpeg_err or not DependencyManager.has_ffmpeg():
+            if is_ffmpeg_err:
+                DependencyManager.clear_executable_cache()
+                self.check_ffmpeg()
+            elif not DependencyManager.has_ffmpeg():
                 self.check_ffmpeg()
 
     def resizeEvent(self, event):
@@ -742,7 +750,12 @@ class MainWindow(QMainWindow):
                 try:
                     probe_result = probe_container(file)
                 except Exception as e:
-                    QMessageBox.warning(self, t("alert_analysis_err_title"), t("alert_analysis_err_msg", filename=os.path.basename(file), error=str(e)))
+                    err_str = str(e)
+                    QMessageBox.warning(self, t("alert_analysis_err_title"), t("alert_analysis_err_msg", filename=os.path.basename(file), error=err_str))
+                    if is_ffmpeg_missing_error(err_str) or is_ffmpeg_incompatible_error(err_str):
+                        DependencyManager.clear_executable_cache()
+                        self.check_ffmpeg()
+                        return
                     continue
 
                 audio_streams = probe_result.get("audio_streams", [])
@@ -800,7 +813,8 @@ class MainWindow(QMainWindow):
         else:
             QMessageBox.critical(self, t("alert_job_err_title"), t("alert_job_err_msg", error=error_msg))
 
-        if is_ffmpeg_missing_error(error_msg):
+        if is_ffmpeg_missing_error(error_msg) or is_ffmpeg_incompatible_error(error_msg):
+            DependencyManager.clear_executable_cache()
             self.check_ffmpeg()
 
     def on_verification_warning(self, job_id: str, model_name: str, warning_type: str):

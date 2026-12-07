@@ -305,10 +305,12 @@ class TestCrossPlatformSupport(unittest.TestCase):
 
     def test_get_executable_legacy_bin_discovery_on_macos(self):
         """Verify get_executable discovers FFmpeg in legacy Application Support/EarPurifier/bin."""
+        DependencyManager.clear_executable_cache()
         legacy_bin = os.path.normpath(os.path.join(test_appdata, "EarPurifier", "bin", "ffmpeg"))
         with patch("sys.platform", "darwin"):
             with patch.object(DependencyManager, "get_bin_dir", return_value=os.path.expanduser("~/.earpurifier/bin")), \
-                 patch.object(DependencyManager, "get_appdata_dir", return_value=os.path.join(test_appdata, "EarPurifier")):
+                 patch.object(DependencyManager, "get_appdata_dir", return_value=os.path.join(test_appdata, "EarPurifier")), \
+                 patch.object(DependencyManager, "_is_compatible_ffmpeg_binary", return_value=True):
                 def fake_isfile(path):
                     return os.path.normpath(path) == legacy_bin
                 with patch("os.path.isfile", side_effect=fake_isfile):
@@ -504,9 +506,11 @@ class TestCrossPlatformSupport(unittest.TestCase):
 
     def test_get_executable_posix_chmod_safety(self):
         """Verify get_executable attempts chmod 0o755 when binary exists without executable bit."""
+        DependencyManager.clear_executable_cache()
         fake_bin = os.path.join("/test/bin", "ffmpeg")
         with patch("sys.platform", "darwin"):
             with patch.object(DependencyManager, "get_bin_dir", return_value="/test/bin"), \
+                 patch.object(DependencyManager, "_is_compatible_ffmpeg_binary", return_value=True), \
                  patch("os.path.isfile", return_value=True), \
                  patch("os.access", return_value=False), \
                  patch("os.chmod") as mock_chmod:
@@ -526,9 +530,11 @@ class TestCrossPlatformSupport(unittest.TestCase):
 
     def test_get_executable_homebrew_fallback_on_macos(self):
         """Verify get_executable discovers Homebrew binaries when not in default GUI PATH."""
+        DependencyManager.clear_executable_cache()
         target_bin = os.path.normpath("/opt/homebrew/bin/ffmpeg")
         with patch("sys.platform", "darwin"):
-            with patch("shutil.which", return_value=None):
+            with patch("shutil.which", return_value=None), \
+                 patch.object(DependencyManager, "_is_compatible_ffmpeg_binary", return_value=True):
                 with patch("os.path.isfile") as mock_isfile, \
                      patch("os.access", return_value=True):
                     # Simulate /opt/homebrew/bin/ffmpeg exists

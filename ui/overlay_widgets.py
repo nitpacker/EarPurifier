@@ -34,6 +34,7 @@ class DownloadOverlayWidget(QWidget):
         card_layout.setSpacing(10)
 
         self.lbl_title = QLabel(title_text)
+        self.lbl_title.setWordWrap(True)
         self.lbl_title.setStyleSheet("font-size: 16px; font-weight: 800; color: #0b2318; border: none; background: transparent;")
         self.lbl_title.setAlignment(Qt.AlignCenter)
         card_layout.addWidget(self.lbl_title)

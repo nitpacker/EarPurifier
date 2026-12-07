@@ -5,6 +5,7 @@ import subprocess
 import logging
 import re
 import shutil
+from collections import deque
 from typing import Optional
 from PySide6.QtCore import QThread, Signal
 try:
@@ -98,11 +99,16 @@ class LocalJobProcessor(QThread):
     def _handle_local_abort(self, job_id: str, temp_dir: str):
         self._log(job_id, "Aborting: Terminating local AI engine and cleaning up...")
         if self.current_process is not None:
+            proc = self.current_process
             try:
                 from process_tracker import kill_process_tree, unregister_process
-                kill_process_tree(self.current_process.pid)
-                self.current_process.kill()
-                unregister_process(self.current_process)
+                kill_process_tree(proc.pid)
+                proc.kill()
+                try:
+                    proc.wait(timeout=3)
+                except Exception:
+                    pass
+                unregister_process(proc)
             except Exception:
                 pass
             self.current_process = None
@@ -119,6 +125,9 @@ class LocalJobProcessor(QThread):
             self.queue_manager.update_job(job_id, {"message": "Job aborted and cleaned up."})
         self._log(job_id, "Job aborted and cleaned up.")
 
+    STREAM_DURATION_THRESHOLD_SEC = 600.0
+    STREAM_SIZE_THRESHOLD_BYTES = 64 * 1024 * 1024
+
     @staticmethod
     def get_cmd_prefix(engine_exe: str, engine_python: Optional[str] = None) -> list:
         if sys.platform == "win32":
@@ -126,6 +135,55 @@ class LocalJobProcessor(QThread):
         if engine_python and os.path.exists(engine_python):
             return [engine_python, engine_exe]
         return [engine_exe]
+
+    @staticmethod
+    def _read_flac_duration(flac_path: str) -> float:
+        """
+        Zero-subprocess exact duration read from a FLAC STREAMINFO header (RFC 9639).
+        Returns 0.0 if the file is not a valid FLAC or has total_samples == 0.
+        """
+        if not flac_path or not os.path.isfile(flac_path):
+            return 0.0
+        try:
+            with open(flac_path, "rb") as f:
+                header = f.read(42)
+            if len(header) < 26 or header[:4] != b"fLaC":
+                return 0.0
+            if (header[4] & 0x7F) != 0:
+                return 0.0
+            packed = int.from_bytes(header[18:26], "big")
+            sample_rate = (packed >> 44) & 0xFFFFF
+            total_samples = packed & 0xFFFFFFFFF
+            if sample_rate > 0 and total_samples > 0:
+                return float(total_samples) / float(sample_rate)
+        except OSError:
+            pass
+        return 0.0
+
+    @classmethod
+    def _should_use_streaming(cls, orig_duration: float, flac_path: str) -> bool:
+        if orig_duration > cls.STREAM_DURATION_THRESHOLD_SEC:
+            return True
+        if orig_duration <= 0.0 and flac_path and os.path.isfile(flac_path):
+            flac_duration = cls._read_flac_duration(flac_path)
+            if flac_duration > cls.STREAM_DURATION_THRESHOLD_SEC:
+                return True
+            try:
+                return os.path.getsize(flac_path) > cls.STREAM_SIZE_THRESHOLD_BYTES
+            except OSError:
+                return False
+        return False
+
+    @staticmethod
+    def _resolve_stream_runner_path() -> str:
+        base_dir = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+        candidate = os.path.join(base_dir, "local_stream_runner.py")
+        if os.path.isfile(candidate):
+            return candidate
+        fallback = os.path.join(os.path.dirname(os.path.abspath(__file__)), "local_stream_runner.py")
+        if os.path.isfile(fallback):
+            return fallback
+        raise FileNotFoundError(f"local_stream_runner.py not found at {candidate}")
 
     def process_local_job(self, job_id, job):
         if not DependencyManager.has_local_engine():
@@ -205,17 +263,35 @@ class LocalJobProcessor(QThread):
             
             engine_exe = DependencyManager.get_engine_separator_exe()
             engine_python = DependencyManager.get_engine_python()
-            cmd_prefix = self.get_cmd_prefix(engine_exe, engine_python)
+            use_streaming = self._should_use_streaming(orig_duration, flac_path)
+            streamed_flac_path = os.path.join(temp_dir, "vocals_isolated.flac")
 
-            cmd = cmd_prefix + [
-                flac_path,
-                "-m", model_name,
-                "--model_file_dir", models_dir,
-                "--output_dir", temp_dir,
-                "--output_format", "WAV",
-                "--single_stem", "Vocals",
-                "--log_level", "INFO"
-            ]
+            if use_streaming:
+                runner_src = self._resolve_stream_runner_path()
+                staged_runner = os.path.join(temp_dir, "local_stream_runner.py")
+                shutil.copyfile(runner_src, staged_runner)
+                cmd = [
+                    engine_python,
+                    "-u",
+                    staged_runner,
+                    "--input", flac_path,
+                    "--output", streamed_flac_path,
+                    "--model", model_name,
+                    "--model_dir", models_dir,
+                    "--output_dir", temp_dir,
+                ]
+            else:
+                cmd_prefix = self.get_cmd_prefix(engine_exe, engine_python)
+                cmd = cmd_prefix + [
+                    flac_path,
+                    "-m", model_name,
+                    "--model_file_dir", models_dir,
+                    "--output_dir", temp_dir,
+                    "--output_format", "WAV",
+                    "--single_stem", "Vocals",
+                    "--use_soundfile",
+                    "--log_level", "INFO",
+                ]
             
             self._log(job_id, f"Model {model_name} initialized. Processing audio...")
             
@@ -244,10 +320,11 @@ class LocalJobProcessor(QThread):
             register_process(self.current_process)
             process = self.current_process
             
-            percent_pattern = re.compile(r'(\d{1,3})%')
+            percent_pattern = re.compile(r'EP_PROGRESS:\s*(\d{1,3})%') if use_streaming else re.compile(r'(\d{1,3})%')
+            tqdm_prefix_pattern = re.compile(r'^\s*\d{1,3}%\|[^|\r\n]*\|(?:[^\]\r\n]*\]|\s*)')
             last_pct = -1
-            captured_output = []
-            is_two_pass = ("kim" in model_name.lower())
+            captured_output = deque(maxlen=400)
+            is_two_pass = (not use_streaming) and ("kim" in model_name.lower())
             current_pass = 1
             
             while True:
@@ -258,7 +335,9 @@ class LocalJobProcessor(QThread):
                 if not line and process.poll() is not None:
                     break
                 if line:
-                    captured_output.append(line)
+                    cleaned_line = tqdm_prefix_pattern.sub("", line)
+                    if cleaned_line.strip():
+                        captured_output.append(cleaned_line)
                     match = percent_pattern.search(line)
                     if match:
                         try:
@@ -288,13 +367,16 @@ class LocalJobProcessor(QThread):
                     raise RuntimeError(f"{summary}\n\n--- Details (exit code {process.returncode}) ---\n{raw_details}")
                 raise RuntimeError(f"{summary} (exit code {process.returncode})")
             
-            # Identify vocal file with case-insensitive check
-            clean_wav = None
-            for f in os.listdir(temp_dir):
-                f_low = f.lower()
-                if f_low.endswith(".wav") and ("(vocals)" in f_low or "vocals" in f_low or "vocal" in f_low):
-                    clean_wav = os.path.join(temp_dir, f)
-                    break
+            # Identify vocal file
+            if use_streaming:
+                clean_wav = streamed_flac_path if os.path.isfile(streamed_flac_path) else None
+            else:
+                clean_wav = None
+                for f in os.listdir(temp_dir):
+                    f_low = f.lower()
+                    if f_low.endswith(".wav") and ("(vocals)" in f_low or "vocals" in f_low or "vocal" in f_low):
+                        clean_wav = os.path.join(temp_dir, f)
+                        break
                     
             if not clean_wav or not os.path.exists(clean_wav):
                 files_found = os.listdir(temp_dir)
@@ -309,7 +391,7 @@ class LocalJobProcessor(QThread):
             
             padded_wav = os.path.join(temp_dir, "clean_padded.wav")
             try:
-                pad_or_trim_audio(clean_wav, orig_duration, padded_wav, abort_check=is_aborted)
+                padded_wav = pad_or_trim_audio(clean_wav, orig_duration, padded_wav, abort_check=is_aborted)
             except Exception:
                 if is_aborted():
                     self._handle_local_abort(job_id, temp_dir)
